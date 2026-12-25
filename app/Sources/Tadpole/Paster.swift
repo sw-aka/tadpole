@@ -1,0 +1,384 @@
+import AppKit
+import ApplicationServices
+import Carbon
+import os
+import TadpoleCore
+
+private let log = Logger(subsystem: "com.alldeploy.tadpole", category: "clipboard")
+
+/// The system clipboard. Dictated text goes on it as a promise, which tells us when another app reads it.
+@MainActor
+final class SystemClipboard: Clipboard {
+    struct Part: Equatable {
+        var type: NSPasteboard.PasteboardType
+        var data: Data
+    }
+    /// The items with their types in order: the first one is what the other app thinks is best.
+    typealias Saved = [[Part]]
+
+    private final class Promise: NSObject, NSPasteboardItemDataProvider {
+        let text: String
+        let onRead: @MainActor () -> Void
+        init(_ text: String, _ onRead: @escaping @MainActor () -> Void) { self.text = text; self.onRead = onRead }
+        func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+            item.setString(text, forType: type)
+            MainActor.assumeIsolated { onRead() }
+        }
+    }
+
+    static let shared = SystemClipboard()
+    private let board: NSPasteboard
+    private let testAccess: ClipboardAccess?
+    private var promise: Promise?
+    /// What this app put on the clipboard last. It can be put back without reading the clipboard.
+    private var own: (change: Int, text: String, isPassing: Bool)?
+    /// The share code that the user copied here for another Mac. It stays allowed to get there.
+    private var ownSecret: (change: Int, saved: Saved?)?
+    private static let limit = 128 << 20
+    /// How password managers mark what they copy. macOS does not tell whether that was for this Mac only, so it is
+    /// put back like that: a password must not reach other devices because of a dictation.
+    private static let secret: Set<String> = ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType", "com.agilebits.onepassword"]
+    private static let silentKey = "clipboardReadsAreSilent"
+
+    /// Tests use a pasteboard of their own and choose the permission.
+    init(board: NSPasteboard = .general, access: ClipboardAccess? = nil) {
+        self.board = board
+        testAccess = access
+    }
+
+    var changeCount: Int { board.changeCount }
+
+    var access: ClipboardAccess {
+        if let testAccess { return testAccess }
+        switch board.accessBehavior {
+        case .default: return .untested
+        case .ask: return .asks
+        case .alwaysAllow: return .allowed
+        case .alwaysDeny: return .denied
+        @unknown default: return .asks
+        }
+    }
+
+    /// Whether the old contents can be saved before pasting without a question from macOS.
+    var mayRead: Bool { access.mayRead(untestedIsSilent: UserDefaults.standard.bool(forKey: Self.silentKey)) }
+
+    /// Reads the clipboard once, on the Setup page, so that macOS asks now and not during a dictation.
+    /// Returns false if there is nothing of another app to read.
+    func askForAccess() -> Bool {
+        guard !(board.types ?? []).isEmpty, own?.change != board.changeCount else { return false }
+        let contents = board.pasteboardItems?.first.flatMap { item in item.types.first.flatMap { item.data(forType: $0) } }
+        // Read, and still nothing to decide: this macOS does not ask.
+        if contents != nil, access == .untested { UserDefaults.standard.set(true, forKey: Self.silentKey) }
+        return true
+    }
+
+    func save() -> SavedClipboard<Saved> {
+        if let own, own.change == board.changeCount { return .contents(Self.plain(own.text)) }
+        if (board.types ?? []).isEmpty { return .contents([]) }
+        guard mayRead else { return .notAllowed }
+        guard let items = board.pasteboardItems else { return .unreadable }
+        var size = 0
+        var saved: Saved = []
+        for item in items {
+            var parts: [Part] = []
+            for type in item.types {
+                guard let data = item.data(forType: type) else {
+                    log.error("clipboard type without contents: \(type.rawValue, privacy: .public)")
+                    return .unreadable
+                }
+                size += data.count
+                guard size <= Self.limit else { return .unreadable }
+                parts.append(Part(type: type, data: data))
+            }
+            saved.append(parts)
+        }
+        if ownSecret?.change == board.changeCount { ownSecret?.saved = saved }
+        return .contents(saved)
+    }
+
+    func offer(_ text: String, onRead: @escaping @MainActor () -> Void) {
+        let promise = Promise(text, onRead)
+        self.promise = promise
+        let item = NSPasteboardItem()
+        item.setDataProvider(promise, forTypes: [.string])
+        // Asks clipboard managers to leave this passing text alone (nspasteboard.org).
+        for marker in ["org.nspasteboard.TransientType", "org.nspasteboard.AutoGeneratedType"] {
+            item.setData(Data(), forType: NSPasteboard.PasteboardType(marker))
+        }
+        board.prepareForNewContents(with: .currentHostOnly)
+        board.writeObjects([item])
+    }
+
+    func write(_ text: String, isPassing: Bool = false) {
+        promise = nil
+        clear(isPassing)
+        board.setString(text, forType: .string)
+        own = (board.changeCount, text, isPassing)
+    }
+
+    /// For passwords. Clipboard managers do not keep or show it (nspasteboard.org).
+    func writeConcealed(_ text: String) {
+        promise = nil
+        own = nil
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        board.clearContents()
+        board.writeObjects([item])
+        ownSecret = (board.changeCount, nil)
+    }
+
+    private static func plain(_ text: String) -> Saved { [[Part(type: .string, data: Data(text.utf8))]] }
+
+    private func clear(_ isPassing: Bool) {
+        if isPassing { board.prepareForNewContents(with: .currentHostOnly) } else { board.clearContents() }
+    }
+
+    func restore(_ saved: Saved) -> Bool {
+        // Everything is ready before the clipboard is cleared.
+        var items: [NSPasteboardItem] = []
+        for parts in saved {
+            let item = NSPasteboardItem()
+            for part in parts where !item.setData(part.data, forType: part.type) { return false }
+            items.append(item)
+        }
+        promise = nil
+        let own = own.flatMap { saved == Self.plain($0.text) ? $0 : nil }
+        let isOwnSecret = ownSecret?.saved == saved
+        clear(own?.isPassing == true || !isOwnSecret && saved.contains { $0.contains { Self.secret.contains($0.type.rawValue) } })
+        guard items.isEmpty || board.writeObjects(items) else { return false }
+        // Our own text is back under a new count. Without this it would look like another app's.
+        if let own { self.own = (board.changeCount, own.text, own.isPassing) }
+        ownSecret = isOwnSecret ? (board.changeCount, saved) : nil
+        return true
+    }
+}
+
+/// Looks at what has the keyboard focus. Runs away from the main thread, because other apps may be slow to answer.
+enum Focus {
+    private static let editable: Set<String> = [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, "AXSearchField"]
+    private static let notEditable: Set<String> = [
+        kAXButtonRole, kAXCheckBoxRole, kAXRadioButtonRole, kAXPopUpButtonRole, kAXMenuButtonRole, kAXImageRole, kAXSliderRole,
+        kAXListRole, kAXOutlineRole, kAXTableRole, kAXBrowserRole, kAXGridRole, kAXMenuRole, kAXMenuItemRole, kAXMenuBarRole,
+        kAXToolbarRole, kAXTabGroupRole, "AXLink",
+    ]
+
+    // MARK: Browsers
+
+    /// Chrome and apps built like it tell nothing about their focus until assistive software asks for it, and
+    /// need about two seconds then. So the app in front is asked when a recording starts, and told to stop later,
+    /// because this costs the browser some speed. All of this runs on `queue`.
+    private static let queue = DispatchQueue(label: "tadpole.focus", qos: .userInitiated)
+    nonisolated(unsafe) private static var woken: [(app: AXUIElement, attribute: String)] = []
+    nonisolated(unsafe) private static var wakeCount = 0
+
+    @MainActor
+    static func wake() {
+        queue.async { wakeCount += 1 }
+        guard let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != getpid() else { return }
+        let app = front.processIdentifier, bundleID = front.bundleIdentifier, bundle = front.bundleURL
+        // The box opens at this moment. Questions to macOS and to the disk would hold up its first frames.
+        queue.async {
+            guard PasteAccess.mayPaste(into: bundleID) else { return }
+            let element = AXUIElementCreateApplication(app)
+            AXUIElementSetMessagingTimeout(element, 0.5)
+            guard attribute(element, kAXFocusedUIElementAttribute) == nil else { return }
+            // Already on means that a screen reader needs it. Chrome reports an error and does it anyway.
+            guard let name = PasteRule.focusSwitch(bundleID, bundle: bundle), attribute(element, name) as? Bool != true else { return }
+            AXUIElementSetAttributeValue(element, name as CFString, kCFBooleanTrue)
+            if !woken.contains(where: { CFEqual($0.app, element) }) { woken.append((element, name)) }
+        }
+    }
+
+    /// Not at once: the text is still to come, which can take a while after an outage, and maybe the next dictation.
+    static func rest() {
+        queue.async {
+            let count = wakeCount
+            queue.asyncAfter(deadline: .now() + 180) { if count == wakeCount { sleep() } }
+        }
+    }
+
+    static func restNow() { queue.sync { sleep() } }
+
+    private static func sleep() {
+        for (app, name) in woken { AXUIElementSetAttributeValue(app, name as CFString, kCFBooleanFalse) }
+        woken = []
+    }
+
+    // MARK: Focus
+
+    /// Where the user is now, to compare with later.
+    @MainActor
+    static func snapshot() async -> FocusSnapshot? {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+        let app = front.processIdentifier, bundleID = front.bundleIdentifier
+        // Also the permission is checked there, because the box changes its shape at this moment.
+        return await Task.detached(priority: .userInitiated) {
+            PasteAccess.mayPaste(into: bundleID) ? describe(app, focused()) : FocusSnapshot(app: app)
+        }.value
+    }
+
+    /// `before` is the place where the user stopped talking.
+    @MainActor
+    static func target(before: FocusSnapshot?) async -> PasteTarget {
+        let app = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let result = await Task.detached(priority: .userInitiated) { current(app, before) }.value
+        // Reading the focus takes a moment. The app must still be the same after it.
+        return result != .secure && NSWorkspace.shared.frontmostApplication?.processIdentifier != app ? .moved : result
+    }
+
+    private static func focused() -> AXUIElement? {
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.5)
+        guard let focused = attribute(system, kAXFocusedUIElementAttribute), CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
+        let element = focused as! AXUIElement
+        AXUIElementSetMessagingTimeout(element, 0.5)
+        return element
+    }
+
+    private static func describe(_ app: pid_t, _ element: AXUIElement?) -> FocusSnapshot {
+        guard let element else { return FocusSnapshot(app: app) }
+        var window: AnyHashable?, owner: pid_t = 0
+        if let found = attribute(element, kAXWindowAttribute), CFGetTypeID(found) == AXUIElementGetTypeID() {
+            window = AnyHashable(found as! AXUIElement)
+            // Not of the element itself: web pages have a process of their own.
+            AXUIElementGetPid(found as! AXUIElement, &owner)
+        }
+        return FocusSnapshot(app: app, element: AnyHashable(element), window: window, role: attribute(element, kAXRoleAttribute) as? String,
+                             windowOwner: owner == 0 ? nil : owner)
+    }
+
+    private static func isGone(_ element: AnyHashable?) -> Bool {
+        guard let base = element?.base, CFGetTypeID(base as CFTypeRef) == AXUIElementGetTypeID() else { return false }
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(base as! AXUIElement, kAXRoleAttribute as CFString, &value) == .invalidUIElement
+    }
+
+    private static func current(_ app: pid_t?, _ before: FocusSnapshot?) -> PasteTarget {
+        if IsSecureEventInputEnabled() { return .secure }
+        let element = focused()
+        if let element, attribute(element, kAXSubroleAttribute) as? String == kAXSecureTextFieldSubrole { return .secure }
+        guard let app, let before else { return .moved }
+        let now = describe(app, element)
+        let isSame = before.isSamePlace(as: now, elementIsGone: false)
+            || before.isSamePlace(as: now, elementIsGone: isGone(before.element))
+        guard isSame else { return .moved }
+        let running = NSRunningApplication(processIdentifier: app)
+        let front = PasteRule.FrontApp(isOwn: app == getpid(), bundleID: running?.bundleIdentifier, bundle: running?.bundleURL)
+        return PasteRule.target(front, element.map(kind) ?? .unclear)
+    }
+
+    private static func kind(_ element: AXUIElement) -> PasteRule.Focus {
+        let role = attribute(element, kAXRoleAttribute) as? String ?? ""
+        var settable = DarwinBoolean(false)
+        if AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable) == .success, settable.boolValue { return .text }
+        if editable.contains(role) {
+            // A read-only text view has the role but cannot be changed.
+            let known = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success
+            return known && !settable.boolValue ? .unclear : .text
+        }
+        return notEditable.contains(role) ? .control : .unclear
+    }
+
+    /// The character before the cursor or the selection, if the app tells. Only for real text fields: what a
+    /// terminal reports is not always where the text goes.
+    static func previousCharacter() async -> Character? {
+        // Two units, because some characters need both.
+        await stateBeforeCursor(2)?.text.last
+    }
+
+    static func field(_ text: String) async -> FieldState? { await stateBeforeCursor(PasteRule.window(text)) }
+
+    private static func stateBeforeCursor(_ limit: Int) async -> FieldState? {
+        await Task.detached(priority: .userInitiated) {
+            guard let element = focused(), kind(element) == .text,
+                  let value = attribute(element, kAXSelectedTextRangeAttribute), CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+            var cursor = CFRange()
+            guard AXValueGetValue(value as! AXValue, .cfRange, &cursor), cursor.location >= 0 else { return nil }
+            // Told before there is a text to read. Asking for an empty piece of it fails in some apps that can read.
+            var names: CFArray?
+            if AXUIElementCopyParameterizedAttributeNames(element, &names) == .success, let names = names as? [String],
+               !names.contains(kAXStringForRangeParameterizedAttribute) { return nil }
+            let place = describe(0, element)
+            guard cursor.location > 0 else { return FieldState(field: place.element, window: place.window, app: place.windowOwner) }
+            let length = min(cursor.location, limit)
+            var before = CFRange(location: cursor.location - length, length: length)
+            var text: CFTypeRef?
+            guard let range = AXValueCreate(.cfRange, &before),
+                  AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString, range, &text) == .success else { return nil }
+            return (text as? String).map { FieldState(field: place.element, window: place.window, app: place.windowOwner, cursor: cursor.location, text: $0) }
+        }.value
+    }
+
+    enum Answer { case normal, refused, failed, hangs }
+
+    /// Asks the app itself for something that every app knows.
+    static func answer(of app: pid_t) async -> Answer {
+        await Task.detached(priority: .userInitiated) {
+            let element = AXUIElementCreateApplication(app), start = uptime()
+            AXUIElementSetMessagingTimeout(element, 0.5)
+            var value: CFTypeRef?
+            let error = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &value)
+            return answer(error, after: uptime() - start)
+        }.value
+    }
+
+    /// An app without support for this gives the same error as one that hangs, but at once.
+    static func answer(_ error: AXError, after seconds: TimeInterval) -> Answer {
+        if error == .success { return .normal }
+        // The one error for an app that Tadpole may not control.
+        if error == .apiDisabled { return .refused }
+        return error == .cannotComplete && seconds > 0.4 ? .hangs : .failed
+    }
+
+    private static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
+    }
+}
+
+@MainActor
+final class Paster {
+    private let paste: ClipboardPaste<SystemClipboard>
+    private var last: Task<Delivery, Never>?
+
+    init(clipboard: SystemClipboard? = nil) { paste = ClipboardPaste(board: clipboard ?? .shared) }
+
+    /// One paste at a time, so two results can never mix up the clipboard.
+    func deliver(_ text: String, _ focus: FocusSnapshot?, onTaken: @escaping @MainActor () -> Void) async -> Delivery {
+        let previous = last
+        let task = Task { @MainActor in
+            _ = await previous?.value
+            // What these tell about their text is not where it goes.
+            let running = focus.flatMap { NSRunningApplication(processIdentifier: $0.app) }
+            let isTerminal = PasteRule.FrontApp(isOwn: false, bundleID: running?.bundleIdentifier, bundle: running?.bundleURL) == .terminal
+            let delivery = await paste.deliver(text, permitted: PasteAccess.mayPaste(into: NSWorkspace.shared.frontmostApplication?.bundleIdentifier),
+                                               app: focus?.app, previous: Focus.previousCharacter,
+                                               field: { isTerminal ? nil : await Focus.field($0) }, onTaken: onTaken,
+                                               isHanging: { if let focus { await Focus.answer(of: focus.app) == .hangs } else { false } },
+                                               check: { await Focus.target(before: focus) }, pressPaste: Self.pressPaste)
+            if PasteAccess.pastesAnyway {
+                // An app that hangs, or that the user has quit meanwhile, says nothing about the permission.
+                var appRefuses = false
+                if let focus { appRefuses = await Focus.answer(of: focus.app) == .refused }
+                PasteAccess.learn(from: delivery, appRefuses: appRefuses)
+            }
+            return delivery
+        }
+        last = task
+        return await task.value
+    }
+
+    private static func pressPaste() -> Bool {
+        // A private source ignores modifier keys the user happens to hold.
+        let source = CGEventSource(stateID: .privateState)
+        let key = KeyNames.pasteKeyCode()
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false) else { return false }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        return true
+    }
+}

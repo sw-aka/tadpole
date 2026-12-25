@@ -1,0 +1,35 @@
+Tadpole is a dictation app for the Mac. Copyright (C) 2026 the Tadpole authors.
+
+Tadpole's own code is licensed under AGPL-3.0-only; see LICENSE. The components
+below keep their own licenses. The complete list with every license text is made
+at each build (scripts/make-notices.py) and is in the app as
+Contents/Resources/Notices.txt.
+
+Speech recognition uses transcribe.cpp, MIT License,
+Copyright (c) 2026 The transcribe.cpp authors:
+https://github.com/handy-computer/transcribe.cpp
+
+transcribe.cpp contains:
+- ggml, MIT License, Copyright (c) 2023-2026 The ggml authors:
+  https://github.com/ggml-org/ggml
+  with code from YaRN (MIT), llamafile (MIT), FP16 (MIT) and Arm Optimized
+  Routines (MIT OR Apache-2.0 WITH LLVM-exception)
+- Silero VAD, MIT License, Copyright (c) 2020-present Silero Team:
+  https://github.com/snakers4/silero-vad
+- miniz, MIT License: https://github.com/richgel999/miniz
+- a logarithm ported from Sleef, Boost Software License 1.0:
+  https://github.com/shibatch/sleef
+
+The speech helper is written in Rust and contains the Rust standard library and
+the crates in server/Cargo.lock, among them tokio, hyper, axum and serde, under
+permissive licenses such as MIT and Apache-2.0.
+
+The speech model is not part of Tadpole or of its downloads. The app downloads it
+from Hugging Face when the user asks for it. It is NVIDIA's Parakeet Unified
+English 0.6B, converted for transcribe.cpp, and is licensed by NVIDIA Corporation
+under the NVIDIA Open Model License:
+https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/
+
+Tadpole is an independent project. It is not made or endorsed by NVIDIA, Hugging
+Face, Tailscale, Nord Security or Apple. Their names are trademarks of their
+respective owners.
