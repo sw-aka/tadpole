@@ -195,7 +195,7 @@ The Dictation key works as before after a restart.
 
 ## Build from source
 
-You need Xcode with the macOS 26 SDK or later, stable Rust through [rustup](https://rustup.rs), and cmake (`brew install cmake`).
+You need Xcode 27 or later, stable Rust through [rustup](https://rustup.rs), and cmake (`brew install cmake`).
 
 ```sh
 make app

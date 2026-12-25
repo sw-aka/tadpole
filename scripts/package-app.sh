@@ -1,8 +1,8 @@
 #!/bin/sh
 # Build dist/Tadpole.app: the app, its speech helper, the icon and the licenses.
 #
-# Needs Xcode with the macOS 26 SDK or later, stable Rust through rustup, and
-# cmake. Everything it downloads or builds stays in .build/ and dist/.
+# Needs Xcode 27 or later, stable Rust through rustup, and cmake. Everything
+# it downloads or builds stays in .build/ and dist/.
 #
 #   TADPOLE_VERSION             version of the app, 0.0.0-dev without it
 #   TADPOLE_RELEASE_REPOSITORY  OWNER/NAME on GitHub that this build updates
@@ -34,7 +34,7 @@ command -v cargo >/dev/null || fail "Rust is missing. Install it from https://ru
 command -v cmake >/dev/null || fail "cmake is missing. Install it, for example with: brew install cmake"
 SDK_PATH=$(xcrun --sdk macosx --show-sdk-path) || fail "Xcode is missing."
 SDK_VERSION=$(xcrun --sdk macosx --show-sdk-version)
-[ "${SDK_VERSION%%.*}" -ge 26 ] || fail "Xcode with the macOS 26 SDK or later is needed; this one has $SDK_VERSION."
+[ "${SDK_VERSION%%.*}" -ge 27 ] || fail "Xcode 27 or later is needed; this one has the macOS $SDK_VERSION SDK."
 MINIMUM_OS=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' app/packaging/Info.plist)
 
 export CARGO_HOME="${TADPOLE_CARGO_HOME:-$ROOT/.build/cargo}"
