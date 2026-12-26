@@ -15,6 +15,8 @@ struct UpdateInstaller: Sendable {
     let certificate: Data
     /// Unpacked. Keeps a damaged archive from filling the disk.
     var sizeLimit = 1_000_000_000
+    /// How long a new program may take to end when it is tried out. macOS looks at new programs before it runs them.
+    var trialTime: TimeInterval = 30
     var freeSpace: @Sendable (URL) -> Int? = { try? $0.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity }
 
     /// A folder on the volume of the app that only this user can open, in a place where nobody else can rename it.
@@ -86,7 +88,39 @@ struct UpdateInstaller: Sendable {
                 throw UpdateProblem("The update could not be saved: \(error.localizedDescription)")
             }
         }
+        try tryOut(new, home: folder)
         return new
+    }
+
+    /// Starts both programs, because the old app is deleted before anybody knows whether the new one runs on this Mac. They do not know the
+    /// option, so they end before they open or change anything. How they end does not matter, only that they do it by themselves.
+    func tryOut(_ new: URL, home: URL) throws {
+        let contents = new.appendingPathComponent("Contents")
+        let name = NSDictionary(contentsOf: contents.appendingPathComponent("Info.plist"))?["CFBundleExecutable"] as? String ?? "Tadpole"
+        for program in ["MacOS/" + name, Self.helper] {
+            // Twice, in case macOS was only slow or busy the first time.
+            guard try Self.starts(contents.appendingPathComponent(program), home, trialTime) || Self.starts(contents.appendingPathComponent(program), home, trialTime) else {
+                throw UpdateProblem("The new version does not start on this Mac, so it was not installed. You can go on with this one, try again, or install the new version yourself from the release page.")
+            }
+        }
+    }
+
+    private static func starts(_ program: URL, _ home: URL, _ limit: TimeInterval) throws -> Bool {
+        let process = Process()
+        process.executableURL = program
+        process.arguments = ["--no-such-option"]
+        // Whatever it does, it does not find the data of the user.
+        process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": home.path, "CFFIXED_USER_HOME": home.path]
+        process.currentDirectoryURL = home
+        for keyPath in [\Process.standardInput, \.standardOutput, \.standardError] { process[keyPath: keyPath] = FileHandle.nullDevice }
+        do { try process.run() } catch { return false }
+        let end = uptime() + limit
+        while process.isRunning {
+            if Task.isCancelled || uptime() > end { kill(process.processIdentifier, SIGKILL) }
+            usleep(20_000)
+        }
+        try Task.checkCancellation()
+        return process.terminationReason == .exit
     }
 
     /// Signature, version and what this Mac needs for it.
@@ -225,23 +259,26 @@ struct UpdateInstaller: Sendable {
 
     /// Waits in a process of its own until the process `pid` has ended, deletes the old app and opens the new one.
     /// More than once if needed: right after the end macOS may still take the app for running, and then refuses to open it.
-    static func reopen(_ app: URL, deleting folder: URL, after pid: Int32 = getpid(), with opener: String = "/usr/bin/open") throws {
+    /// The running program is in that folder, so it cannot go earlier. After `patience` steps of 0.2 s the app is no longer opened by itself,
+    /// and it is only looked at every `pause` seconds.
+    static func reopen(_ app: URL, deleting folder: URL, after pid: Int32 = getpid(), with opener: String = "/usr/bin/open",
+                       patience: Int = 3000, pause: Int = 30) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         // Ten minutes: quitting first finishes what was recorded.
         process.arguments = ["-c", """
         n=0
         while kill -0 "$1" 2>/dev/null; do
-          [ $n -lt 3000 ] || exit 1
-          sleep 0.2; n=$((n + 1))
+          if [ $n -lt "$5" ]; then sleep 0.2; n=$((n + 1)); else sleep "$6"; fi
         done
         /bin/rm -rf "$2"
+        [ $n -lt "$5" ] || exit 0
         for pause in 1 2 4 8; do
           "$4" "$3" && exit 0
           sleep $pause
         done
         exec "$4" "$3"
-        """, "sh", String(pid), folder.path, app.path, opener]
+        """, "sh", String(pid), folder.path, app.path, opener, String(patience), String(pause)]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice

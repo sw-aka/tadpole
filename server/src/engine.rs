@@ -12,8 +12,11 @@ use transcribe_cpp::{
 };
 
 use crate::log;
+use crate::rest::{self, Awake};
 
 pub const RATE: usize = 16_000;
+/// A single word at most.
+pub const SHORT: usize = RATE;
 
 /// Text of a recording in progress. Each call returns the whole text so far.
 pub trait Live {
@@ -74,6 +77,15 @@ impl Worker for ParakeetWorker {
         if samples.len() < RATE / 100 {
             return Ok(String::new());
         }
+        // With so little sound the engine often hears a word in noise, or misses
+        // the only one. Silence at the end cures that; longer audio loses its
+        // full stops to it (docs/research/benchmark.md).
+        let padded = (samples.len() < SHORT).then(|| {
+            let mut padded = samples.to_vec();
+            padded.resize(samples.len() + RATE / 2, 0.0);
+            padded
+        });
+        let samples = padded.as_deref().unwrap_or(samples);
         let result = self.whole.run(samples, &RunOptions::default());
         Ok(result.map_err(|e| e.to_string())?.text.trim().to_string())
     }
@@ -133,17 +145,20 @@ impl Pool {
         self: &Arc<Self>,
         cancelled: impl Fn() -> bool,
     ) -> Result<Option<Lease>, String> {
-        if let Some(lease) = self.spare() {
-            return Ok(Some(lease));
-        }
+        let awake = rest::ENGINE.wake();
+        let awake = match self.spare(awake) {
+            Ok(lease) => return Ok(Some(lease)),
+            Err(awake) => awake,
+        };
         // A panic in the loader must not block later loads.
         let _turn = self.loading.lock().unwrap_or_else(|e| e.into_inner());
         if cancelled() {
             return Ok(None);
         }
-        if let Some(lease) = self.spare() {
-            return Ok(Some(lease));
-        }
+        let awake = match self.spare(awake) {
+            Ok(lease) => return Ok(Some(lease)),
+            Err(awake) => awake,
+        };
         let started = Instant::now();
         let worker = self.loader.load()?;
         log(&format!(
@@ -151,21 +166,25 @@ impl Pool {
             started.elapsed().as_millis()
         ));
         self.state.lock().unwrap().in_use += 1;
-        Ok(Some(self.lease(worker)))
+        Ok(Some(self.lease(worker, awake)))
     }
 
-    fn spare(self: &Arc<Self>) -> Option<Lease> {
+    /// Gives `awake` back if there is none.
+    fn spare(self: &Arc<Self>, awake: Awake<'static>) -> Result<Lease, Awake<'static>> {
         let mut state = self.state.lock().unwrap();
         state.last_used = Instant::now();
-        let worker = state.spare.pop()?;
+        let Some(worker) = state.spare.pop() else {
+            return Err(awake);
+        };
         state.in_use += 1;
-        Some(self.lease(worker))
+        Ok(self.lease(worker, awake))
     }
 
-    fn lease(self: &Arc<Self>, worker: Box<dyn Worker>) -> Lease {
+    fn lease(self: &Arc<Self>, worker: Box<dyn Worker>, awake: Awake<'static>) -> Lease {
         Lease {
             pool: self.clone(),
             worker: Some(worker),
+            _awake: awake,
         }
     }
 
@@ -187,6 +206,7 @@ impl Pool {
 pub struct Lease {
     pool: Arc<Pool>,
     worker: Option<Box<dyn Worker>>,
+    _awake: Awake<'static>,
 }
 
 impl Lease {

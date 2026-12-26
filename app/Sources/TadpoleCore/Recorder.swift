@@ -80,7 +80,7 @@ public final class Recorder: AudioSource, @unchecked Sendable {
         }
         input.start { [weak self] event in
             guard let self else { return }
-            self.sign(event)
+            guard self.sign(event) else { return }
             self.queue.async { self.handle(event) }
         }
         lock.withLock { lastSign = uptime() }
@@ -91,20 +91,35 @@ public final class Recorder: AudioSource, @unchecked Sendable {
         timer.resume()
     }
 
-    /// Any event shows that the input is alive. Its own explanations go before ours.
-    private func sign(_ event: AudioInputEvent) {
+    /// Sound shows that the input is alive, and so do its own explanations, which go before ours. False for one that has to wait.
+    private func sign(_ event: AudioInputEvent) -> Bool {
+        let now = uptime()
+        var isTold = true
         let recovered = lock.withLock {
-            lastSign = uptime()
             switch event {
-            case .notice(let notice): inputNotice = notice
-            case .audio: break
+            case .notice(let notice):
+                inputNotice = notice
+                switch notice {
+                case .missing, .cannotOpen: (lastSign, saidHung) = (now, false)
+                case nil, .silent, .hung, .fallback, .lidClosed, .switched:
+                    // Another microphone gets a moment to begin. Not more, or several dead ones in turn would put off the message for ever.
+                    lastSign = max(lastSign, now - hangTimeout * 2 / 3)
+                    // Its name says nothing until it has sound.
+                    isTold = !saidHung
+                }
+                return false
             // Comes just before the sound after a hang. Only the sound shows that it is over.
-            case .gap: return false
+            case .gap:
+                lastSign = now
+                return false
+            case .audio:
+                lastSign = now
+                defer { saidHung = false }
+                return saidHung
             }
-            defer { saidHung = false }
-            return saidHung
         }
-        if recovered, case .audio = event { onUpdate(.notice(lock.withLock { inputNotice })) }
+        if recovered { onUpdate(.notice(lock.withLock { inputNotice })) }
+        return isTold
     }
 
     private func checkInput() {
@@ -113,7 +128,7 @@ public final class Recorder: AudioSource, @unchecked Sendable {
             switch inputNotice {
             // The input is trying again, and says nothing new until that works.
             case .missing, .cannotOpen: return false
-            case nil, .silent, .hung, .fallback, .switched: saidHung = true
+            case nil, .silent, .hung, .fallback, .lidClosed, .switched: saidHung = true
             }
             return true
         }
@@ -129,7 +144,8 @@ public final class Recorder: AudioSource, @unchecked Sendable {
                     append(converter?.finish() ?? [])
                     converter = nil
                     let file = lock.withLock { self.file }
-                    do { try file?.finish() } catch { fail(error) }
+                    // The server gets the last words before the disk is done, which can take a while. History waits for the disk.
+                    do { try file?.finish { lock.withLock { ended = true } } } catch { fail(error) }
                     lock.withLock { ended = true }
                     continuation.resume(returning: file?.available ?? 0)
                 }

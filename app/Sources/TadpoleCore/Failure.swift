@@ -22,6 +22,8 @@ public enum Failure: Error, Equatable, Sendable {
     case local(String)
     case cancelled
 
+    static let incomplete = Failure.server(code: "incomplete", message: "The result did not cover the whole recording.")
+
     public var message: String {
         switch self {
         case .notConfigured: return "The speech model is not here yet. See the Transcription page."

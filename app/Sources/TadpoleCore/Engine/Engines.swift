@@ -37,11 +37,14 @@ public final class Engines: ObservableObject {
         public var network: Network
         /// Why this address does not work.
         public var problem: String?
+        /// The helper has not answered yet.
+        public var isStarting: Bool
         public var id: String { address }
-        public init(address: String, network: Network, problem: String? = nil) {
+        public init(address: String, network: Network, problem: String? = nil, isStarting: Bool = false) {
             self.address = address
             self.network = network
             self.problem = problem
+            self.isStarting = isStarting
         }
     }
 
@@ -126,6 +129,10 @@ public final class Engines: ObservableObject {
             MainActor.assumeIsolated { self?.modelChanged() }
         }.store(in: &bag)
         modelChanged()
+        if defaults.bool(forKey: "continuesDownload") {
+            defaults.removeObject(forKey: "continuesDownload")
+            models.download()
+        }
     }
 
     /// For previews and pictures of the UI.
@@ -215,8 +222,18 @@ public final class Engines: ObservableObject {
         updateSharing()
     }
 
-    /// Before the app quits.
-    public func stop() async {
+    /// Whether another device has something transcribed here.
+    public func isServingOthers() async -> Bool {
+        guard case .on(let addresses) = sharing, !addresses.isEmpty, let parts else { return false }
+        return await parts.helper.client.isBusy()
+    }
+
+    /// Before the app quits. `continuesDownload`: the user did not end it, so the next start goes on with the download.
+    public func stop(continuesDownload: Bool = false) async {
+        switch models.state {
+        case .downloading, .checking: if continuesDownload { parts?.defaults.set(true, forKey: "continuesDownload") }
+        default: break
+        }
         endLooking()
         await models.stop()
         await parts?.helper.stop()
@@ -398,13 +415,13 @@ public final class Engines: ObservableObject {
         let addresses = sent.addresses.map { address in
             var address = address
             guard let result = answer.addresses.first(where: { $0.address == address.address }) else {
-                address.problem = "Starting"
+                address.isStarting = true
                 return address
             }
             address.problem = result.ok ? nil : result.message ?? "This address does not work."
             return address
         }
-        let good = addresses.filter { $0.problem == nil }.prefix(16).map(\.address)
+        let good = addresses.filter { $0.problem == nil && !$0.isStarting }.prefix(16).map(\.address)
         let name = SCDynamicStoreCopyComputerName(nil, nil) as String? ?? "Mac"
         let code = good.isEmpty ? nil : ShareCode(name: name, addresses: good, port: answer.port, token: sent.token, fingerprint: answer.fingerprint).text
         show(.on(addresses), code: code)

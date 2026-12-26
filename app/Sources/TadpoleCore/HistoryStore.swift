@@ -20,6 +20,8 @@ public struct HistoryEntry: Identifiable, Equatable, Sendable {
     public var ended: Date
     /// Something that stays true whatever happens to the text, such as a recording cut short.
     public var remark: String?
+    /// The same end on the time of `HistoryClock`, which decides when it expires. The start, while it is recorded.
+    var kept: HistoryClock.Mark?
 
     public var seconds: Double { Double(samples) / Double(sampleRate) }
 }
@@ -44,6 +46,9 @@ public final class HistoryStore: @unchecked Sendable {
     static let interrupted = "Tadpole ended before this was transcribed."
     static let keptText = "No speech was found this time. The earlier text is kept."
     private var failedRepairs: [UUID: Int] = [:]
+    private var clock: HistoryClock?
+    /// Tests set their own.
+    var moment: () -> Moment = Moment.now
     /// For the user, as long as a damaged history is there. It still has texts that no other page shows. The newest, if there are several.
     public var notice: String? {
         // Its journal has texts too, and stays if somebody deletes only the history itself.
@@ -110,6 +115,7 @@ public final class HistoryStore: @unchecked Sendable {
         let columns = try steps("SELECT name FROM pragma_table_info('recordings')", []) { String(cString: sqlite3_column_text($0, 0)) }
         if !columns.contains("ended") { try run("ALTER TABLE recordings ADD COLUMN ended REAL") }
         if !columns.contains("remark") { try run("ALTER TABLE recordings ADD COLUMN remark TEXT") }
+        if !columns.contains("kept") { try run("ALTER TABLE recordings ADD COLUMN kept TEXT") }
         try run("CREATE INDEX IF NOT EXISTS recordings_created ON recordings(created)")
     }
 
@@ -145,12 +151,19 @@ public final class HistoryStore: @unchecked Sendable {
     // MARK: Changes
 
     public func add(_ id: UUID, created: Date, status: RecordingStatus = .recording, samples: Int = 0, ended: Date? = nil, problem: String? = nil) throws {
-        try change("INSERT OR IGNORE INTO recordings(id, created, samples, status, problem, ended) VALUES(?,?,?,?,?,?)",
-                   [key(id), created.timeIntervalSince1970, samples, status.rawValue, problem, ended?.timeIntervalSince1970])
+        lock.lock(); defer { lock.unlock() }
+        try change("INSERT OR IGNORE INTO recordings(id, created, samples, status, problem, ended, kept) VALUES(?,?,?,?,?,?,?)",
+                   [key(id), created.timeIntervalSince1970, samples, status.rawValue, problem, ended?.timeIntervalSince1970, mark(ended ?? created, nil).stored])
+    }
+
+    /// Set when a recording begins and again when it ends, so a clock that is wrong for a while says nothing about it.
+    private func mark(_ date: Date, _ earlier: HistoryClock.Mark?) throws -> HistoryClock.Mark {
+        let clock = try look(), mark = clock.mark(date)
+        return earlier.map { clock.later(mark, $0) } ?? mark
     }
 
     /// What is needed to write an entry even if an earlier write for it failed.
-    public struct Details: Sendable {
+    public struct Details: Codable, Sendable {
         public var created: Date
         public var samples: Int
         public var ended: Date?
@@ -183,21 +196,23 @@ public final class HistoryStore: @unchecked Sendable {
 
     /// Updates an entry. With details it also creates a missing one; without, a missing one is an error.
     private func write(_ id: UUID, _ details: Details?, status: String, _ statusValue: [Any?], text: String, newText: String? = nil, problem: String?) throws {
+        lock.lock(); defer { lock.unlock() }
         let sql: String, values: [Any?]
         if let details {
+            // Transcribing again changes nothing about its age.
+            let old = try entry(id), kept = try old != nil && details.ended == nil ? old?.kept : mark(details.ended ?? details.created, old?.kept)
             let inserted = status == "?" ? (statusValue[0] as! String) : (newText == nil ? "failed" : "done")
             sql = """
-                INSERT INTO recordings(id, created, samples, status, text, problem, ended, remark) VALUES(?,?,?,?,?,?,?,?)
+                INSERT INTO recordings(id, created, samples, status, text, problem, ended, remark, kept) VALUES(?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET status=\(status), samples=excluded.samples, text=\(text), problem=excluded.problem,
-                  ended=COALESCE(excluded.ended, ended), remark=COALESCE(excluded.remark, remark)
+                  ended=COALESCE(excluded.ended, ended), remark=COALESCE(excluded.remark, remark), kept=excluded.kept
                 """
             values = [key(id), details.created.timeIntervalSince1970, details.samples, inserted, newText, problem,
-                      details.ended?.timeIntervalSince1970, details.remark] + statusValue
+                      details.ended?.timeIntervalSince1970, details.remark, kept?.stored] + statusValue
         } else {
             sql = "UPDATE recordings SET status=\(status), text=\(newText == nil ? "text" : "?"), problem=? WHERE id=?"
             values = statusValue + (newText.map { [$0] } ?? []) + [problem, key(id)]
         }
-        lock.lock(); defer { lock.unlock() }
         try run(sql, values)
         guard sqlite3_changes(db) == 1 else { throw Failure.local("History database: the recording is missing.") }
         onChange?()
@@ -230,39 +245,72 @@ public final class HistoryStore: @unchecked Sendable {
         let patterns = words.map { word in
             "%" + word.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "%", with: "\\%").replacingOccurrences(of: "_", with: "\\_") + "%"
         }
-        return try query("SELECT id, created, samples, status, text, problem, ended, remark FROM recordings \(filter) ORDER BY created DESC, rowid DESC", patterns)
+        return try query("SELECT id, created, samples, status, text, problem, ended, remark, kept FROM recordings \(filter) ORDER BY created DESC, rowid DESC", patterns)
     }
 
     public func entry(_ id: UUID) throws -> HistoryEntry? {
-        try query("SELECT id, created, samples, status, text, problem, ended, remark FROM recordings WHERE id=?", [key(id)]).first
+        try query("SELECT id, created, samples, status, text, problem, ended, remark, kept FROM recordings WHERE id=?", [key(id)]).first
     }
 
     public func audioURL(_ id: UUID) -> URL { paths.recording(id) }
 
     // MARK: Expiry and recovery
 
+    /// A clock that cannot be saved counts until the app ends.
+    private func look() throws -> HistoryClock {
+        let now = moment()
+        var new = HistoryClock(now)
+        if let clock { new = clock } else if try !steps("SELECT 1 FROM sqlite_master WHERE name='clock'", [], { _ in () }).isEmpty,
+            let state = try steps("SELECT state FROM clock", [], { sqlite3_column_text($0, 0).map { String(cString: $0) } }).first ?? nil,
+            let saved = try? JSONDecoder().decode(HistoryClock.self, from: Data(state.utf8)) { new = saved }
+        new.look(now)
+        let isFirst = clock == nil
+        clock = new
+        // Also before the first purge: without it, the next start would begin again with a clock that may be wrong then.
+        if isFirst { save(new) }
+        return new
+    }
+
+    private func save(_ clock: HistoryClock) {
+        // Not when the history is opened: that has to work on a full disk.
+        try? run("CREATE TABLE IF NOT EXISTS clock(id INTEGER PRIMARY KEY, state TEXT NOT NULL)")
+        if let state = try? JSONEncoder().encode(clock) { try? run("INSERT OR REPLACE INTO clock(id, state) VALUES(1,?)", [String(decoding: state, as: UTF8.self)]) }
+    }
+
     /// Drops old audio and old text, then entries with neither. Recordings in use are never touched.
     /// Audio that cannot be deleted does not hold up the rest. Its error comes at the end.
-    public func purge(_ retention: Retention, now: Date = Date()) throws {
+    public func purge(_ retention: Retention) throws {
         lock.lock(); defer { lock.unlock() }
-        let audioLimit = now.addingTimeInterval(-Double(max(retention.audioHours, 0)) * 3600)
-        let textLimit = now.addingTimeInterval(-Double(max(retention.textDays, 0)) * 86400)
+        var clock = try look()
+        let files = Result { try expiringFiles() }
+        if case .success(let files) = files { clock.see(files: files.map(\.name)) }
+        self.clock = clock
+        save(clock)
+        let audioTime = Double(max(retention.audioHours, 0)) * 3600, textTime = Double(max(retention.textDays, 0)) * 86400
         var failed: Error?
         let before = sqlite3_total_changes(db)
+        var hasRemoved = false
+        // Audio that goes changes no row, and it stays gone if a later step fails.
+        defer { if hasRemoved || sqlite3_total_changes(db) != before { onChange?() } }
         // All in one step. Otherwise each entry waits for the disk, and the list is read again for each.
         try run("BEGIN")
         do {
             for var entry in try entries() where !entry.status.isActive {
-                if entry.hasAudio, entry.ended <= audioLimit {
+                // Made by a version without this time, so only its date tells. A full disk must not keep old audio.
+                if entry.kept == nil, clock.isInDoubt { continue }
+                let start = entry.kept ?? clock.mark(entry.ended)
+                if entry.kept == nil { try? run("UPDATE recordings SET kept=? WHERE id=?", [start.stored, key(entry.id)]) }
+                if entry.hasAudio, clock.hasPassed(audioTime, since: start) {
                     do {
                         try removeAudio(entry.id)
                         entry.hasAudio = false
+                        hasRemoved = true
                     } catch { failed = failed ?? error }
                 }
-                let hasText = !(entry.text ?? "").isEmpty && entry.ended > textLimit
-                if !entry.hasAudio, !hasText {
+                let isTextOver = clock.hasPassed(textTime, since: start)
+                if !entry.hasAudio, isTextOver || (entry.text ?? "").isEmpty {
                     try run("DELETE FROM recordings WHERE id=?", [key(entry.id)])
-                } else if entry.text != nil, entry.ended <= textLimit {
+                } else if entry.text != nil, isTextOver {
                     try run("UPDATE recordings SET text=NULL WHERE id=?", [key(entry.id)])
                 }
             }
@@ -271,20 +319,62 @@ public final class HistoryStore: @unchecked Sendable {
             try? run("ROLLBACK")
             throw error
         }
-        if sqlite3_total_changes(db) != before { onChange?() }
-        do { try purgeDamaged(textLimit) } catch { failed = failed ?? error }
+        do {
+            for file in try files.get() where clock.hasPassed(textTime, file: file.name) {
+                try Paths.remove(file.url)
+                hasRemoved = true
+            }
+        } catch { failed = failed ?? error }
         if let failed { throw failed }
     }
 
-    /// A damaged history was last written with its newest text. The time in its name is from when it was set aside. If the
-    /// clock was wrong for one of them, the later one counts, so that nothing goes too early.
-    private func purgeDamaged(_ limit: Date) throws {
-        for file in try damagedFiles() {
-            guard let written = try? FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date, written <= limit,
-                  Double(file.lastPathComponent.dropFirst(Self.damagedPrefix.count).prefix { $0.isNumber }) ?? 0 <= limit.timeIntervalSince1970 else { continue }
-            try Paths.remove(file)
-            onChange?()
+    /// Texts outside the history: what was set aside. They normally only live until the next start, except a damaged history.
+    /// The date is part of the name, so one that is written again starts anew. Whether it is right does not matter.
+    private func expiringFiles() throws -> [(name: String, url: URL)] {
+        try (damagedFiles() + [paths.unsaved, unsavedPart]).compactMap { url in
+            guard let written = try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date else { return nil }
+            return ("\(url.lastPathComponent) \(written.timeIntervalSince1970)", url)
         }
+    }
+
+    // MARK: Texts that history did not take
+
+    struct Unsaved: Codable, Sendable {
+        var id: UUID
+        var text: String
+        var details: Details
+    }
+
+    /// The app has to end, so these texts go into a file next to the history. The next start takes them.
+    func putAside(_ texts: [Unsaved]) throws {
+        lock.lock(); defer { lock.unlock() }
+        let earlier = try unsavedTexts().filter { old in !texts.contains { $0.id == old.id } }
+        let new = unsavedPart
+        try Paths.remove(new)
+        guard FileManager.default.createFile(atPath: new.path, contents: try JSONEncoder().encode(earlier + texts), attributes: [.posixPermissions: 0o600]) else {
+            throw RecordingFileError.system("Could not save the text", errno)
+        }
+        do {
+            try Paths.flush(new)
+            guard rename(new.path, paths.unsaved.path) == 0 else { throw RecordingFileError.system("Could not save the text", errno) }
+        } catch {
+            try? Paths.remove(new)
+            throw error
+        }
+    }
+
+    private var unsavedPart: URL { paths.unsaved.appendingPathExtension("new") }
+
+    private func unsavedTexts() throws -> [Unsaved] {
+        guard access(paths.unsaved.path, F_OK) == 0 else { return [] }
+        // One that cannot be read now may be fine later. One that is damaged has nothing for anybody.
+        let data = try Data(contentsOf: paths.unsaved)
+        return (try? JSONDecoder().decode([Unsaved].self, from: data)) ?? []
+    }
+
+    private func takeUnsaved() throws {
+        for item in try unsavedTexts() { try finish(item.id, text: item.text, item.details) }
+        try Paths.remove(paths.unsaved)
     }
 
     /// Marks a recording as made or used by this run, so that `recover` leaves it alone. Never waits for the database.
@@ -296,6 +386,8 @@ public final class HistoryStore: @unchecked Sendable {
     /// as it is, so that it can be transcribed, deleted and expire. Only a file without sound is deleted.
     public func recover(now: Date = Date()) throws {
         lock.lock(); defer { lock.unlock() }
+        // First, because their entries still look unfinished.
+        try takeUnsaved()
         let problem = Self.interrupted
         var known = Set<UUID>()
         var unrepaired: Error?
@@ -361,7 +453,7 @@ public final class HistoryStore: @unchecked Sendable {
                 : Date(timeIntervalSince1970: sqlite3_column_double(row, 6))
             return HistoryEntry(id: id, created: created, samples: samples, status: RecordingStatus(rawValue: text(3) ?? "") ?? .failed,
                                 text: text(4), problem: text(5), hasAudio: access(self.paths.recording(id).path, F_OK) == 0,
-                                ended: ended, remark: text(7))
+                                ended: ended, remark: text(7), kept: text(8).flatMap(HistoryClock.Mark.init(stored:)))
         }.compactMap { $0 }
     }
 

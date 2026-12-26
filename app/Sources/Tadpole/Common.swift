@@ -65,6 +65,39 @@ struct InfoRow<Trailing: View>: View {
     }
 }
 
+/// The title of rows that most people do not need. `isLocked`: they are in use, so they stay open and nothing in them is overlooked.
+struct FoldRow: View {
+    let title: String
+    let state: String
+    let isOpen: Bool
+    var isLocked = false
+    let toggle: () -> Void
+
+    var body: some View {
+        if isLocked {
+            LabeledContent(title) { Text(state) }
+        } else {
+            Button(action: toggle) {
+                HStack(spacing: 8) {
+                    Text(title)
+                    Spacer(minLength: 12)
+                    Text(state).foregroundStyle(.secondary)
+                    Image(systemName: isOpen ? "chevron.down" : "chevron.right").imageScale(.small).foregroundStyle(.secondary).frame(width: 12)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(title)
+            .accessibilityValue(Self.spoken(state, isOpen: isOpen))
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction(.default, toggle)
+        }
+    }
+
+    static func spoken(_ state: String, isOpen: Bool) -> String { "\(state), \(isOpen ? "expanded" : "collapsed")" }
+}
+
 /// The surface of the setup, close to a section of a grouped form.
 struct Card: ViewModifier {
     var isSelected = false
@@ -78,6 +111,9 @@ struct Card: ViewModifier {
 }
 
 extension View {
+    /// Blue, for the most useful next step.
+    @ViewBuilder func main(_ isMain: Bool) -> some View { if isMain { buttonStyle(.borderedProminent) } else { self } }
+
     func card(isSelected: Bool = false) -> some View { modifier(Card(isSelected: isSelected)) }
 }
 

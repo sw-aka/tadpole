@@ -29,14 +29,15 @@ struct SettingsView: View {
                     ForEach(BoxCorner.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
                 Toggle("Show words while I talk", isOn: $settings.showsWords)
-                NumberRow(title: "If pasting fails, offer Copy for", unit: "seconds", number: model.copySeconds)
                 Toggle("Sounds", isOn: $settings.sounds)
+                NumberRow(title: "If pasting fails, offer Copy for", unit: "seconds", number: model.copySeconds)
             }
+            WordsSection(settings: settings, announce: model.announce)
             Section {
                 NumberRow(title: "Keep text", unit: "days", number: model.textDays)
                 NumberRow(title: "Keep audio", unit: "hours", number: model.audioHours)
             } header: { Text("History") } footer: {
-                Footnote("A failed recording has no text, so it is deleted together with its audio. Tadpole checks every hour.")
+                Footnote("A failed recording has no text, so it is deleted together with its audio.")
             }
             Section("App") {
                 LoginToggle(loginItem: loginItem, usesDictationKey: model.usesDictationKey)

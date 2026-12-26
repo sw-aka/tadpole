@@ -59,6 +59,8 @@ public final class AppSettings: ObservableObject {
     @Published public var copySeconds: Int { didSet { defaults.set(copySeconds, forKey: "copySeconds") } }
     @Published public var sounds: Bool { didSet { defaults.set(sounds, forKey: "sounds") } }
     @Published public var hotKey: HotKey { didSet { defaults.set(try? JSONEncoder().encode(hotKey), forKey: "hotKey") } }
+    /// Whether letting go of the shortcut ends the recording after it was held. See `HoldToTalk`.
+    @Published public var holdToTalk: Bool { didSet { defaults.set(holdToTalk, forKey: "holdToTalk") } }
     /// The one before the Dictation key was chosen.
     public var earlierHotKey: HotKey { didSet { defaults.set(try? JSONEncoder().encode(earlierHotKey), forKey: "earlierHotKey") } }
     @Published public var retention: Retention {
@@ -66,6 +68,22 @@ public final class AppSettings: ObservableObject {
             defaults.set(retention.textDays, forKey: "textDays")
             defaults.set(retention.audioHours, forKey: "audioHours")
         }
+    }
+
+    /// Names and brands, as typed. Never log them.
+    @Published public var words: [WordList.Entry] {
+        didSet {
+            defaults.set(WordList.stored(words), forKey: "words")
+            preparedWords = nil
+        }
+    }
+    private var preparedWords: WordList?
+    /// Ready to use. Kept, because the live words need it all the time.
+    public var wordList: WordList {
+        if let preparedWords { return preparedWords }
+        let list = WordList(words)
+        preparedWords = list
+        return list
     }
 
     public static let copySeconds = 2...60
@@ -82,6 +100,8 @@ public final class AppSettings: ObservableObject {
         sounds = defaults.object(forKey: "sounds") as? Bool ?? true
         hotKey = defaults.data(forKey: "hotKey").flatMap { try? JSONDecoder().decode(HotKey.self, from: $0) } ?? .standard
         earlierHotKey = defaults.data(forKey: "earlierHotKey").flatMap { try? JSONDecoder().decode(HotKey.self, from: $0) } ?? .standard
+        holdToTalk = defaults.bool(forKey: "holdToTalk")
+        words = WordList.load(defaults.object(forKey: "words"))
         let days = defaults.object(forKey: "textDays") as? Int ?? 7
         let hours = defaults.object(forKey: "audioHours") as? Int ?? 24
         retention = Retention(textDays: min(max(days, Self.textDays.lowerBound), Self.textDays.upperBound),

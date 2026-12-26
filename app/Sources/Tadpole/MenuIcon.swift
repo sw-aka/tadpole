@@ -49,7 +49,7 @@ final class MenuIcon {
         case .recording:
             bars = VoiceBars()
             button.image = Logo.recording(reducesMotion() ? .still : bars)
-        case .transcribing:
+        case .transcribing, .finishing:
             button.image = Logo.transcribing(step: nil)
             if !reducesMotion() { moveDots() }
         }

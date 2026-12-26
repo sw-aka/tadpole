@@ -7,6 +7,7 @@ pub mod files;
 pub mod http;
 pub mod identity;
 pub mod live;
+pub mod rest;
 pub mod serve;
 pub mod settings;
 pub mod sharing;
@@ -17,6 +18,15 @@ pub fn log(message: &str) {
     let now = humantime::format_rfc3339_seconds(std::time::SystemTime::now());
     // `eprintln` would panic once the app that reads the log is gone.
     let _ = writeln!(std::io::stderr(), "{now} {message}");
+}
+
+/// A crash leaves its place in the log, but not its message, which can quote
+/// the text that was worked on.
+pub fn log_crashes_without_text() {
+    std::panic::set_hook(Box::new(|crash| {
+        let place = crash.location().map(ToString::to_string);
+        log(&format!("crashed at {}", place.unwrap_or_default()));
+    }));
 }
 
 /// Memory this process uses, as Activity Monitor counts it. The model file is

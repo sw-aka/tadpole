@@ -45,10 +45,13 @@ public final class RecordingFile: AudioSource, @unchecked Sendable {
     private var finished = false
     /// Tests use this to act out a full disk.
     private let capacity: Int
+    /// And this one a slow disk.
+    private let flush: @Sendable (Int32) -> Void
 
-    public init(creating url: URL, capacity: Int = .max) throws {
+    public init(creating url: URL, capacity: Int = .max, flush: @escaping @Sendable (Int32) -> Void = { fsync($0) }) throws {
         self.url = url
         self.capacity = capacity
+        self.flush = flush
         fd = open(url.path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw RecordingFileError.system("Could not create the recording", errno) }
         do {
@@ -76,10 +79,12 @@ public final class RecordingFile: AudioSource, @unchecked Sendable {
 
     /// Writes the final length into the header. No samples may be added afterwards.
     /// The length counts as final even if the header write fails; `repair` can fix the header later.
-    public func finish() throws {
+    /// `whenComplete` is called when everybody can read the whole file, before the wait for the disk.
+    public func finish(whenComplete: () -> Void = {}) throws {
         let count = lock.withLock { finished = true; return written }
         try Self.writeAll(fd, Self.header(samples: count), at: 0)
-        fsync(fd)
+        whenComplete()
+        flush(fd)
     }
 
     public func read(offset: Int, count: Int) throws -> Data {
@@ -124,6 +129,13 @@ public final class RecordingFile: AudioSource, @unchecked Sendable {
         guard access(url.path, R_OK) == 0,
               let size = try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int else { return nil }
         return max(0, (size - headerSize) / 2)
+    }
+
+    /// The same, but only for a file of ours that is complete. Others can have another rate or format.
+    static func lengthOfOwn(_ url: URL) -> Int? {
+        guard let samples = length(url), let reader = try? FileHandle(forReadingFrom: url),
+              (try? reader.read(upToCount: headerSize)) == header(samples: samples) else { return nil }
+        return samples
     }
 
     /// For reading a recording whose header still says it is empty. Repairs it, or if that fails, returns a

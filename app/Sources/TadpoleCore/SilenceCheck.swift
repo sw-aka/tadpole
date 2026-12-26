@@ -13,6 +13,9 @@ public struct SilenceCheck: Sendable {
     /// Nothing arrived for a while. That time does not count as silence.
     public mutating func pause() { since = nil }
 
+    /// How long there were only zeros.
+    public func length(at now: TimeInterval) -> TimeInterval { since.map { now - $0 } ?? 0 }
+
     /// Returns whether the microphone counts as silent now.
     public mutating func add(_ samples: [Float], at now: TimeInterval) -> Bool {
         if samples.contains(where: { $0 != 0 }) {

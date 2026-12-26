@@ -48,6 +48,8 @@ public struct ServerHealth: Decodable, Equatable, Sendable {
     public var `protocol`: Int
     public var model: String
     public var loaded: Bool
+    /// Somebody dictates or has a file transcribed. Only told to those with the token. Older servers do not know it.
+    public var busy: Bool?
 }
 
 public struct ServerSettings: Codable, Equatable, Sendable {
@@ -185,6 +187,12 @@ public final class ServerClient: @unchecked Sendable {
         return health
     }
 
+    /// Whether a recording is on its way to text there, from any device.
+    func isBusy() async -> Bool {
+        guard let request = try? request("/health", timeout: 2), let data = try? await send(request) else { return false }
+        return (try? JSONDecoder().decode(ServerHealth.self, from: data))?.busy ?? false
+    }
+
     public func settings() async throws -> ServerSettings {
         try decode(await send(try request("/v1/settings")))
     }
@@ -246,8 +254,8 @@ public final class ServerClient: @unchecked Sendable {
         }
         var request = try request("/v1/transcriptions", method: "POST", timeout: idleTimeout)
         request.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
-        let upload = Upload(progress: progress)
         let copy = try RecordingFile.correctedCopy(file, in: copies)
+        let upload = Upload(samples: RecordingFile.lengthOfOwn(copy ?? file), progress: progress)
         defer { if let copy { try? FileManager.default.removeItem(at: copy) } }
         let task = session.uploadTask(with: request, fromFile: copy ?? file)
         task.delegate = upload
@@ -354,6 +362,8 @@ final class Upload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private var continuation: CheckedContinuation<String, Error>?
     private var outcome: Result<String, Error>?
     private let progress: @Sendable (ServerMessage) -> Void
+    /// Length of the audio, if it is known.
+    private let samples: Int?
     private var status = 0
     private var buffer = Data()
     private var result: Result<String, Error>?
@@ -362,7 +372,7 @@ final class Upload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     /// For one line, which can be the text of many hours, or the reason of a refusal.
     static let limit = 16 << 20
 
-    init(progress: @escaping @Sendable (ServerMessage) -> Void) { self.progress = progress }
+    init(samples: Int? = nil, progress: @escaping @Sendable (ServerMessage) -> Void) { (self.samples, self.progress) = (samples, progress) }
 
     /// A cancelled upload can end before this is called.
     func whenDone(_ continuation: CheckedContinuation<String, Error>) {
@@ -434,6 +444,8 @@ final class Upload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private func handle(_ line: Data) {
         guard result == nil, let message = ServerMessage(line) else { return }
         switch message {
+        // As in live mode: a result for less audio would silently lose words. The recording stays in history.
+        case .final(_, let done) where done < samples ?? 0: result = .failure(Failure.incomplete)
         case .final(let text, _): result = .success(text)
         case .error(let code, let text, _): result = .failure(code == "busy" ? Failure.busy : Failure.server(code: code, message: text))
         case .progress(let processed, _):

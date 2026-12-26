@@ -107,7 +107,7 @@ struct HistoryView: View {
 }
 
 /// Before the first recording, a list has nothing to say.
-private struct Welcome: View {
+struct Welcome: View {
     @ObservedObject var model: AppModel
     @ObservedObject private var permissions: Permissions
     @ObservedObject private var engines: Engines
@@ -127,10 +127,15 @@ private struct Welcome: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in permissions.refresh() }
     }
 
+    static func howTo(_ shortcut: String, holds: Bool) -> String {
+        holds ? "Hold \(shortcut) in any app and talk. Let go to stop. Or press it once to start and again to stop."
+            : "Press \(shortcut) in any app and talk. Press it again to stop."
+    }
+
     private var text: String {
         if model.needsSetup { return "Tadpole is not set up completely." }
         if engines.speech != .ready { return "The speech model is not here yet. Until then, recordings are only saved." }
-        return "Press \(model.spokenShortcut) in any app and talk. Press it again to stop."
+        return Self.howTo(model.spokenShortcut, holds: settings.holdToTalk)
     }
 }
 

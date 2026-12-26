@@ -128,6 +128,8 @@ final class SystemClipboard: Clipboard {
         ownSecret = (board.changeCount, nil)
     }
 
+    func isSecret(_ saved: Saved) -> Bool { saved.contains { $0.contains { Self.secret.contains($0.type.rawValue) } } }
+
     private static func plain(_ text: String) -> Saved { [[Part(type: .string, data: Data(text.utf8))]] }
 
     private func clear(_ isPassing: Bool) {
@@ -145,7 +147,7 @@ final class SystemClipboard: Clipboard {
         promise = nil
         let own = own.flatMap { saved == Self.plain($0.text) ? $0 : nil }
         let isOwnSecret = ownSecret?.saved == saved
-        clear(own?.isPassing == true || !isOwnSecret && saved.contains { $0.contains { Self.secret.contains($0.type.rawValue) } })
+        clear(own?.isPassing == true || !isOwnSecret && isSecret(saved))
         guard items.isEmpty || board.writeObjects(items) else { return false }
         // Our own text is back under a new count. Without this it would look like another app's.
         if let own { self.own = (board.changeCount, own.text, own.isPassing) }
@@ -224,7 +226,7 @@ enum Focus {
         let app = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let result = await Task.detached(priority: .userInitiated) { current(app, before) }.value
         // Reading the focus takes a moment. The app must still be the same after it.
-        return result != .secure && NSWorkspace.shared.frontmostApplication?.processIdentifier != app ? .moved : result
+        return result != .secure && result != .secureTerminal && NSWorkspace.shared.frontmostApplication?.processIdentifier != app ? .moved : result
     }
 
     private static func focused() -> AXUIElement? {
@@ -255,17 +257,25 @@ enum Focus {
     }
 
     private static func current(_ app: pid_t?, _ before: FocusSnapshot?) -> PasteTarget {
-        if IsSecureEventInputEnabled() { return .secure }
-        let element = focused()
-        if let element, attribute(element, kAXSubroleAttribute) as? String == kAXSecureTextFieldSubrole { return .secure }
+        let element = focused(), focus = element.map(kind) ?? .unclear
+        let running = app.flatMap { NSRunningApplication(processIdentifier: $0) }
+        let front = PasteRule.FrontApp(isOwn: app == getpid(), bundleID: running?.bundleIdentifier, bundle: running?.bundleURL)
+        let isPassword = element.map { attribute($0, kAXSubroleAttribute) as? String == kAXSecureTextFieldSubrole } ?? false
+        if let refusal = PasteRule.secure(front, focus, isPassword: isPassword, input: secureInput(app)) { return refusal }
         guard let app, let before else { return .moved }
         let now = describe(app, element)
         let isSame = before.isSamePlace(as: now, elementIsGone: false)
             || before.isSamePlace(as: now, elementIsGone: isGone(before.element))
         guard isSame else { return .moved }
-        let running = NSRunningApplication(processIdentifier: app)
-        let front = PasteRule.FrontApp(isOwn: app == getpid(), bundleID: running?.bundleIdentifier, bundle: running?.bundleURL)
-        return PasteRule.target(front, element.map(kind) ?? .unclear)
+        return PasteRule.target(front, focus)
+    }
+
+    /// Who keeps the keys to itself at the moment. macOS names the app that was in front when that began.
+    private static func secureInput(_ app: pid_t?) -> PasteRule.SecureInput {
+        guard IsSecureEventInputEnabled() else { return .off }
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        guard let owner = session?["kCGSSessionSecureInputPID"] as? Int32 else { return .unclear }
+        return owner == app ? .front : .other
     }
 
     private static func kind(_ element: AXUIElement) -> PasteRule.Focus {
@@ -352,7 +362,9 @@ final class Paster {
             // What these tell about their text is not where it goes.
             let running = focus.flatMap { NSRunningApplication(processIdentifier: $0.app) }
             let isTerminal = PasteRule.FrontApp(isOwn: false, bundleID: running?.bundleIdentifier, bundle: running?.bundleURL) == .terminal
-            let delivery = await paste.deliver(text, permitted: PasteAccess.mayPaste(into: NSWorkspace.shared.frontmostApplication?.bundleIdentifier),
+            // About the app of the dictation. If another one is in front now, the user moved, and the check says so.
+            let bundleID = running?.bundleIdentifier ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            let delivery = await paste.deliver(text, permitted: PasteAccess.mayPaste(into: bundleID),
                                                app: focus?.app, previous: Focus.previousCharacter,
                                                field: { isTerminal ? nil : await Focus.field($0) }, onTaken: onTaken,
                                                isHanging: { if let focus { await Focus.answer(of: focus.app) == .hangs } else { false } },

@@ -61,28 +61,35 @@ protocol InputDevice: AnyObject {
 
 /// What `Microphone` needs from Core Audio. Tests use their own, so that they never touch a real microphone.
 struct AudioHardware: Sendable {
-    var resolve: @Sendable (_ choice: MicrophoneChoice, _ excluding: AudioDeviceID?) -> (device: AudioDevice, isFallback: Bool)?
+    var resolve: @Sendable (_ choice: MicrophoneChoice, _ excluding: AudioDeviceID?) -> AudioDevice.Pick?
     var rate: @Sendable (AudioDeviceID) -> Double
     var isAlive: @Sendable (AudioDeviceID) -> Bool
     var open: @Sendable (AudioDevice) throws -> InputDevice
     /// Calls back on the queue when the device goes away or changes its rate. Returns how to end that.
     var watch: @Sendable (AudioDeviceID, DispatchQueue, @escaping () -> Void) -> () -> Void
+    /// The same for the list of devices and the default one.
+    var watchList: @Sendable (DispatchQueue, @escaping () -> Void) -> () -> Void
 
     static let system = AudioHardware(resolve: { AudioDevice.resolve($0, excluding: $1) }, rate: AudioDevice.rate, isAlive: AudioDevice.isAlive,
                                       open: { try InputUnit($0) }, watch: { device, queue, action in
+        AudioHardware.listen(device, [kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyNominalSampleRate], queue, action)
+    }, watchList: { queue, action in
+        AudioHardware.listen(AudioObjectID(kAudioObjectSystemObject), [kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDevices], queue, action)
+    })
+
+    private static func listen(_ object: AudioObjectID, _ watched: [AudioObjectPropertySelector], _ queue: DispatchQueue, _ action: @escaping () -> Void) -> () -> Void {
         let block: AudioObjectPropertyListenerBlock = { _, _ in action() }
-        let watched = [kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyNominalSampleRate]
         for selector in watched {
             var address = AudioDevice.property(selector)
-            AudioObjectAddPropertyListenerBlock(device, &address, queue, block)
+            AudioObjectAddPropertyListenerBlock(object, &address, queue, block)
         }
         return {
             for selector in watched {
                 var address = AudioDevice.property(selector)
-                AudioObjectRemovePropertyListenerBlock(device, &address, queue, block)
+                AudioObjectRemovePropertyListenerBlock(object, &address, queue, block)
             }
         }
-    })
+    }
 }
 
 /// A Core Audio input unit.
@@ -166,8 +173,8 @@ private final class InputUnit: InputDevice {
     private static func check(_ status: OSStatus) throws { if status != noErr { throw AudioError(status: status) } }
 }
 
-/// Records from the chosen microphone. If it disappears, changes its rate or goes quiet, recording goes
-/// on with the best microphone that is left.
+/// Records from the chosen microphone. If it disappears, changes its rate, delivers nothing or is in a closed lid, recording goes
+/// on with the best microphone that is left. One that only sends zeros may be muted on purpose, so that is only said.
 final class Microphone: AudioInput, @unchecked Sendable {
     private let queue = DispatchQueue(label: "tadpole.microphone", qos: .userInteractive)
     private let choice: MicrophoneChoice
@@ -178,10 +185,16 @@ final class Microphone: AudioInput, @unchecked Sendable {
     private var lastAudio = uptime()
     private var nextTry: TimeInterval = 0
     private var hadAudio = false
+    /// Something came from the device since it was opened.
+    private var isDelivering = false
+    /// When to look for a better microphone again, while this one is silent.
+    private var nextLook: TimeInterval = 0
     /// Reopenings since the last sound, because of silence or a microphone that could not be opened.
     private var attempts = 0
     /// The device of the last attempt, also if it could not be opened.
     private var tried: AudioDevice?
+    /// It is not the chosen microphone, but the one used instead.
+    private var isReplacement = false
     /// A device that stayed quiet or could not be opened. It is only used again if no other one works.
     private var skipped: AudioDeviceID?
     /// Changes of the rate since the last sound at the right rate. A device that never settles counts as quiet in the end.
@@ -194,20 +207,41 @@ final class Microphone: AudioInput, @unchecked Sendable {
     /// What there is to say while the open microphone works: nothing, or which one is used.
     private var usual: AudioNotice?
     private var endWatch: (() -> Void)?
+    /// Only between `prepare` and `start`.
+    private var endListWatch: (() -> Void)?
 
     init(_ choice: MicrophoneChoice, hardware: AudioHardware = .system) {
         self.choice = choice
         self.hardware = hardware
     }
 
-    deinit { unwatch() }
+    deinit {
+        unwatch()
+        endListWatch?()
+    }
 
     /// Does the slow part ahead of time. Does not open the microphone.
     func prepare() {
         queue.async { [self] in
             guard unit == nil, handler == nil else { return }
             unit = hardware.resolve(choice, nil).flatMap { try? hardware.open($0.device) }
+            endListWatch = hardware.watchList(queue) { [weak self] in self?.prepareAgain() }
+            watchPrepared()
         }
+    }
+
+    private func watchPrepared() {
+        unwatch()
+        endWatch = unit.map { hardware.watch($0.device.id, queue) { [weak self] in self?.prepareAgain() } }
+    }
+
+    /// Another microphone, or another rate. Otherwise the next recording would have to do the slow part. Nobody pressed a key, so
+    /// a wireless headset is left alone: it only takes a moment longer when it is needed.
+    private func prepareAgain() {
+        guard handler == nil, let device = hardware.resolve(choice, nil)?.device, !device.mayBeWireless,
+              unit?.device != device || unit?.rate != hardware.rate(device.id) else { return }
+        unit = try? hardware.open(device)
+        watchPrepared()
     }
 
     func start(_ handler: @escaping @Sendable (AudioInputEvent) -> Void) {
@@ -217,7 +251,10 @@ final class Microphone: AudioInput, @unchecked Sendable {
             // What was prepared may be out of date: other device, or other sample rate.
             let current = hardware.resolve(choice, nil)
             if let unit, unit.device != current?.device || hardware.rate(unit.device.id) != unit.rate { self.unit = nil }
+            unwatch()
             open(current)
+            endListWatch?()
+            endListWatch = nil
             let timer = DispatchSource.makeTimerSource(queue: queue)
             timer.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20), leeway: .milliseconds(5))
             timer.setEventHandler { [weak self] in self?.tick() }
@@ -239,8 +276,9 @@ final class Microphone: AudioInput, @unchecked Sendable {
         }
     }
 
-    private func open(_ found: (device: AudioDevice, isFallback: Bool)?) {
+    private func open(_ found: AudioDevice.Pick?) {
         nextTry = uptime() + 1
+        isDelivering = false
         guard let found else {
             unit = nil
             return tell(.missing)
@@ -249,9 +287,11 @@ final class Microphone: AudioInput, @unchecked Sendable {
         if tried?.uid != found.device.uid {
             // This one may be muted although the last one had sound.
             silence = SilenceCheck()
-            usual = tried.map { .switched(from: $0.name, to: found.device.name) } ?? (found.isFallback ? .fallback(using: found.device.name) : nil)
+            let name = found.device.name
+            usual = found.reason == .lidClosed ? .lidClosed(using: name) : tried.map { .switched(from: $0.name, to: name) } ?? (found.reason == .missing ? .fallback(using: name) : nil)
         }
         tried = found.device
+        isReplacement = found.reason != .chosen
         do {
             // What was prepared may not work any more. The user is already talking, so a new one is made at once.
             if let prepared = unit, (try? prepared.start()) == nil { unit = nil }
@@ -272,7 +312,18 @@ final class Microphone: AudioInput, @unchecked Sendable {
     private func tick() {
         deliver()
         // No data for a second: the device died, the Mac slept, or another app reconfigured it.
-        if uptime() - lastAudio > 1, uptime() >= nextTry { reopen(isQuiet: true) }
+        if uptime() - lastAudio > 1, uptime() >= nextTry { return reopen(isQuiet: true) }
+        lookForBetter()
+    }
+
+    /// While this one is silent. Only if the lid was closed, or the chosen microphone is back: any other change could turn on a
+    /// microphone although the user has muted this one.
+    private func lookForBetter() {
+        guard let unit, silence.length(at: lastAudio) > SilenceCheck.atStart, uptime() >= nextLook else { return }
+        nextLook = uptime() + 1
+        guard let better = hardware.resolve(choice, skipped), better.device.id != unit.device.id,
+              better.reason == .chosen && isReplacement || better.reason == .lidClosed && unit.device.isInLid else { return }
+        reopen(isQuiet: false)
     }
 
     /// `isQuiet`: nothing came from the device. One that only changed its rate is fine, and headsets can do that several times.
@@ -281,12 +332,14 @@ final class Microphone: AudioInput, @unchecked Sendable {
         unwatch()
         unit?.stop()
         deliver()
+        // One that is not built in had 5 s to begin. Another 5 s would only lose more words.
+        let isDead = unit != nil && !isDelivering && tried?.isBuiltIn == false
         unit = nil
         // The same device gets a second chance, for example after sleep. If it stays quiet, use another one.
         // A replacement that only changes its rate stays: the one before it did not work.
         if isQuiet {
             attempts += 1
-            if attempts > 1 { skipped = tried?.id }
+            if attempts > 1 || isDead { skipped = tried?.id }
         }
         open(hardware.resolve(choice, skipped) ?? hardware.resolve(choice, nil))
     }
@@ -301,6 +354,7 @@ final class Microphone: AudioInput, @unchecked Sendable {
         // A headset that is still connecting is not muted.
         if missing > 0.3, notice != .silent { silence.pause() }
         hadAudio = true
+        isDelivering = true
         attempts = 0
         if skipped == unit.device.id { skipped = nil }
         if rateChanges > 0 || unsettled == unit.device.id, hardware.rate(unit.device.id) == unit.rate {

@@ -2,9 +2,11 @@ import SwiftUI
 import TadpoleCore
 
 /// Lets other devices use the model of this Mac.
-struct SharingSection: View {
+struct SharingRows: View {
     @ObservedObject var engines: Engines
     @ObservedObject var models: ModelStore
+    /// By the user. It is open anyway while it is on.
+    @Binding var isOpen: Bool
     let copy: (String) -> Void
     var announce: (String) -> Void = { _ in }
     @State private var isBusy = false
@@ -12,7 +14,8 @@ struct SharingSection: View {
     private var isOn: Bool { engines.sharing != .off }
 
     var body: some View {
-        Section {
+        FoldRow(title: "Share this Mac", state: isOn ? "On" : "Off", isOpen: isOpen, isLocked: isOn) { isOpen.toggle() }
+        if isOn || isOpen {
             Toggle(isOn: Binding(get: { isOn }, set: { on in change { await engines.setSharing(on) } })) {
                 Text("Let my other devices use this Mac")
                 if models.state != .ready { Text("Needs the speech model on this Mac.") }
@@ -22,16 +25,13 @@ struct SharingSection: View {
             if isOn {
                 Toggle(isOn: Binding(get: { engines.sharesOnLocalNetwork }, set: { on in change { await engines.setSharesOnLocalNetwork(on) } })) {
                     Text("Also allow on my local network")
-                    Text("For devices on the same Wi-Fi or cable, without Tailscale or Meshnet.")
+                    Text("For devices on the same Wi-Fi or cable, without Tailscale or Meshnet. It counts for every network you join, also in a cafe.")
                 }
                 .disabled(isBusy)
                 state
             }
             // Also without a working address, so a lost device can be locked out at any time.
             if engines.hasShareCode { ShareCodeRow(code: engines.shareCode, engines: engines, copy: copy, announce: announce) }
-        } header: { Text("Share this Mac") } footer: {
-            Footnote(isOn ? "The share code is like a password, so keep it to your own devices. Tadpole has to be running here. macOS may ask to allow incoming connections."
-                : "Other devices can send recordings here and get the text back. Everything is encrypted.")
         }
     }
 
@@ -54,6 +54,8 @@ struct SharingSection: View {
 
     private func change(_ work: @escaping () async -> Void) {
         isBusy = true
+        // Turned off, it stays open under the pointer.
+        isOpen = true
         Task { await work(); isBusy = false }
     }
 }
@@ -66,11 +68,12 @@ private struct AddressRow: View {
                 Text(address.address).textSelection(.enabled).monospacedDigit()
             } label: {
                 Label { Text(address.network.rawValue) } icon: {
-                    if address.problem == nil { DoneMark().accessibilityLabel("Works") }
+                    if address.isStarting { ProgressView().controlSize(.small).accessibilityHidden(true) }
+                    else if address.problem == nil { DoneMark().accessibilityLabel("Works") }
                     else { Image(systemName: "xmark.circle.fill").foregroundStyle(.orange).accessibilityLabel("Does not work") }
                 }
             }
-            if let problem = address.problem { Text(problem).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.leading, 28) }
+            if let note = address.isStarting ? "Starting" : address.problem { Text(note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.leading, 28) }
         }
         .accessibilityElement(children: .combine)
     }
@@ -125,8 +128,19 @@ struct ShareCodeRow: View {
         Task { try? await Task.sleep(for: .seconds(1.5)); isCopied = false }
     }
 
+    /// Returns what went wrong. Says the result, because a new code looks like the old one, and is hidden.
+    static func renew(_ engines: Engines, _ announce: (String) -> Void) async -> String? {
+        do { try await engines.renewShareCode() } catch {
+            let problem = Failure(error).message
+            announce(problem)
+            return problem
+        }
+        announce("There is a new code. The old one no longer works.")
+        return nil
+    }
+
     private func renew() {
         problem = nil
-        Task { do { try await engines.renewShareCode() } catch { problem = Failure(error).message } }
+        Task { problem = await Self.renew(engines, announce) }
     }
 }

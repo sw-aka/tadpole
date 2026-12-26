@@ -109,7 +109,7 @@ struct PermissionStep: View {
     var body: some View {
         VStack(spacing: 20) {
             StepHeading(title: "Let Tadpole listen and type", text: "macOS asks you to allow these. You can change them later in System Settings.")
-            VStack(alignment: .leading, spacing: 10) { PermissionRows(permissions: model.permissions, isDivided: true) }
+            VStack(alignment: .leading, spacing: 10) { PermissionRows(permissions: model.permissions, isGuided: true) }
                 .padding(20).frame(maxWidth: .infinity, alignment: .leading).card()
         }
     }

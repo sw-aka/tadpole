@@ -14,7 +14,7 @@ use tadpole_server::live::{HERE, KEEP, Recordings};
 use tadpole_server::serve::serve;
 use tadpole_server::settings::Store;
 use tadpole_server::sharing::{Sharing, is_private};
-use tadpole_server::{http, log, memory_mb};
+use tadpole_server::{http, log, log_crashes_without_text, memory_mb};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
@@ -25,6 +25,7 @@ const LAST_WORDS: Duration = Duration::from_millis(500);
 
 #[tokio::main]
 async fn main() {
+    log_crashes_without_text();
     // Everything made here is private. Many connections need more files than
     // the 256 an app gets.
     // SAFETY: plain system calls on a local struct.

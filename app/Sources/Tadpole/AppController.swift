@@ -23,12 +23,13 @@ final class AppController: NSObject, NSMenuDelegate, NSWindowDelegate, NSMenuIte
         center.box.$mode.sink { [box] in box.update($0) }.store(in: &bag)
         model.settings.$corner.dropFirst().receive(on: RunLoop.main).sink { [box] _ in box.place() }.store(in: &bag)
         if let button = item.button {
-            icon = MenuIcon(button: button, voice: center.box.voice) { [hotKeys = model.hotKeys] in
-                MenuIconState(isRecording: center.isRecording, isProcessing: center.isProcessing, hasProblem: hotKeys.problem != nil)
+            icon = MenuIcon(button: button, voice: center.box.voice) { [hotKeys = model.hotKeys, settings = model.settings] in
+                MenuIconState(isRecording: center.isRecording, isProcessing: center.isProcessing,
+                              isFinishing: center.box.face(showsWords: settings.showsWords)?.status == BoxFace.finishing, hasProblem: hotKeys.problem != nil)
             }
         }
         // The values are read later, all at once: stopping changes two of them.
-        Publishers.Merge3(center.$isRecording.map { _ in }, center.$isProcessing.map { _ in }, model.hotKeys.$problem.map { _ in })
+        Publishers.Merge4(center.$isRecording.map { _ in }, center.$isProcessing.map { _ in }, center.box.$isFinishing.map { _ in }, model.hotKeys.$problem.map { _ in })
             .receive(on: DispatchQueue.main).sink { [weak self] in MainActor.assumeIsolated { self?.icon?.update() } }.store(in: &bag)
     }
 

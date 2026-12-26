@@ -94,8 +94,12 @@ struct TryStep: View {
         switch state {
         case .worked: Label { Text("That worked. It is the same in every app.") } icon: { DoneMark() }
         case .ready: Text("Your words appear here a moment after you stop. Escape cancels a recording.").foregroundStyle(.secondary)
-        case .noPasting: Text("Tadpole is not allowed to paste yet, so a small box offers your words to copy. To allow it, go back to Permissions.")
-                .foregroundStyle(.secondary).multilineTextAlignment(.center)
+        case .noPasting:
+            VStack(spacing: 8) {
+                Text("Tadpole is not allowed to paste yet, so a small box offers your words to copy.")
+                    .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Button("Open Permissions") { model.guided.open(.permissions) }
+            }
         case .waiting: Text("The speech model is not here yet. You can wait for it, or press Done. Until then, recordings are saved in History.")
                 .foregroundStyle(.secondary).multilineTextAlignment(.center)
         case .stopped: Problem("The download of the speech model has stopped. Until it is here, recordings are saved in History.")

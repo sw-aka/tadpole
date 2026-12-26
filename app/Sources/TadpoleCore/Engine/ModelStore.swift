@@ -39,7 +39,16 @@ public final class ModelStore: ObservableObject {
         file = folder.appendingPathComponent(model.fileName)
         part = folder.appendingPathComponent(model.fileName + ".part")
         let received = ModelDownload.size(part)
+        Self.deleteOthers(in: folder, than: model, finished: ModelDownload.size(file) == model.size)
         state = ModelDownload.size(file) == model.size ? .ready : received > 0 && received <= model.size ? .paused(received: received, total: model.size) : .missing
+    }
+
+    /// Another version may have used another model, and nobody would ever delete it. A part of one is of no use at all. A finished one
+    /// stays until this one is `finished`, because the user may still go back to that version.
+    private nonisolated static func deleteOthers(in folder: URL, than model: SpeechModel, finished: Bool) {
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where !name.hasPrefix(model.fileName) {
+            if name.hasSuffix(".gguf.part") || finished && name.hasSuffix(".gguf") { try? Paths.remove(folder.appendingPathComponent(name)) }
+        }
     }
 
     /// A model of a developer, which is used as it is and never deleted.
@@ -82,6 +91,7 @@ public final class ModelStore: ObservableObject {
             let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Downloading the speech model")
             defer { ProcessInfo.processInfo.endActivity(activity) }
             try await ModelDownload(model: model, part: part, file: file, backoff: backoff, freeSpace: freeSpace, report: report).run()
+            Self.deleteOthers(in: file.deletingLastPathComponent(), than: model, finished: true)
         }
         state = .downloading(received: min(ModelDownload.size(part), model.size), total: model.size)
     }

@@ -7,6 +7,7 @@ public enum AudioNotice: Equatable, Sendable {
     case missing
     case cannotOpen(String)
     case fallback(using: String)
+    case lidClosed(using: String)
     case switched(from: String, to: String)
 
     public var message: String {
@@ -16,6 +17,7 @@ public enum AudioNotice: Equatable, Sendable {
         case .missing: return "No microphone found. Connect one to go on."
         case .cannotOpen(let name): return "\(name) could not be opened. Trying again."
         case .fallback(let name): return "The chosen microphone is not connected. Using \(name)."
+        case .lidClosed(let name): return "The lid is closed, so the microphone of this Mac is off. Using \(name)."
         case .switched(let old, let new): return "\(old) stopped. Using \(new)."
         }
     }
@@ -26,7 +28,7 @@ public enum AudioNotice: Equatable, Sendable {
         case .hung: return "Microphone does not respond"
         case .missing: return "No microphone, connect one"
         case .cannotOpen: return "Cannot open the microphone"
-        case .fallback(let name), .switched(_, let name): return "Using \(name)"
+        case .fallback(let name), .lidClosed(let name), .switched(_, let name): return "Using \(name)"
         }
     }
 }

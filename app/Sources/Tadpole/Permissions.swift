@@ -74,7 +74,7 @@ enum PasteAccess: Equatable {
     /// From 27.3 on, macOS neither asks nor puts Tadpole on the list.
     static func steps(isSplit: Bool, hasOnlyChosenApps: Bool, mayNeedRepair: Bool) -> String {
         if hasOnlyChosenApps { return "Tadpole may only control the apps you chose, so it can paste only there. In System Settings, remove Tadpole with -, "
-            + "add it again with +, click Bypass (or Override) System Protections and confirm. Did you already do that? Then click Paste Anyway." }
+            + "add it again with +, click Bypass (or Override) System Protections and confirm. Did you already do that? Then click Paste anyway." }
         return isSplit
             ? "Lets Tadpole paste where you type. In System Settings, click +, add Tadpole, click Bypass (or Override) System Protections, not Choose Apps, and confirm."
                 + (mayNeedRepair ? " Is it already on the list? Then remove it and add it again." : "")

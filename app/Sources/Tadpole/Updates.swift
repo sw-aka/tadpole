@@ -34,6 +34,7 @@ final class Updates: ObservableObject {
         /// How long quitting may take to begin.
         var quitTime = Duration.seconds(5)
         var sizeLimit = 1_000_000_000
+        var trialTime: TimeInterval = 30
         var busyPause = Duration.milliseconds(500)
     }
 
@@ -53,6 +54,10 @@ final class Updates: ObservableObject {
     var version: String { environment.version }
     /// Whether something is being recorded or transcribed. An update never interrupts that, so without an answer it waits.
     var isBusy: () -> Bool = { true }
+    /// Whether another device dictates through this Mac. It takes a moment to find out.
+    var isServingOthers: () async -> Bool = { false }
+    /// The new app is in place, and this one only has to quit.
+    private(set) var isInstalled = false
     /// Called with false right before the app is replaced, and with true if it goes on after all.
     var allowRecording: (Bool) -> Void = { _ in }
 
@@ -74,7 +79,7 @@ final class Updates: ObservableObject {
         self.environment = environment
         // Without a number there is no newer, and without a certificate nothing to compare with.
         if environment.client != nil, let running = ReleaseVersion(environment.version), let certificate = UpdateInstaller.leafCertificate(of: environment.app) {
-            installer = UpdateInstaller(app: environment.app.standardizedFileURL, running: running, certificate: certificate, sizeLimit: environment.sizeLimit)
+            installer = UpdateInstaller(app: environment.app.standardizedFileURL, running: running, certificate: certificate, sizeLimit: environment.sizeLimit, trialTime: environment.trialTime)
         } else {
             installer = nil
         }
@@ -145,7 +150,7 @@ final class Updates: ObservableObject {
                 var hasWaited: Bool
                 repeat {
                     hasWaited = false
-                    while isBusy() || environment.hasDialog() {
+                    while await mustWait() {
                         waitingApp = new
                         isWaiting = true
                         hasWaited = true
@@ -165,6 +170,7 @@ final class Updates: ObservableObject {
                 // No pause from here to the swap, so nothing can be recorded meanwhile or before the app quits.
                 allowRecording(false)
                 try installer.swap(new) { try environment.reopen(installer.app, place) }
+                isInstalled = true
             } catch {
                 if !isQuitting { allowRecording(true) }
                 if let folder { try? FileManager.default.removeItem(at: folder) }
@@ -178,6 +184,13 @@ final class Updates: ObservableObject {
             allowRecording(true)
             state = .failed("The update is installed. Quit Tadpole and open it again to use it.")
         }
+    }
+
+    /// The own dictation is looked at last, because it can begin while the others are asked.
+    private func mustWait() async -> Bool {
+        if isBusy() || environment.hasDialog() { return true }
+        let isServing = await isServingOthers()
+        return isServing || isBusy() || environment.hasDialog()
     }
 
     /// Called when the app begins to quit. An update that is not in place yet is given up, and its files are deleted.

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
-use crate::engine::{Lease, Pool, RATE};
+use crate::engine::{Lease, Pool, RATE, SHORT};
 use crate::{log, memory_mb};
 
 /// How much one side may ask for: this Mac, or all other devices together.
@@ -230,8 +230,8 @@ impl Recordings {
     }
 
     /// Starts or continues a recording and makes the caller its owner. `None`
-    /// means too many are running. A new recording starts loading the model at
-    /// once, in its own thread.
+    /// means too many are running on this side (this Mac or guests). A new recording starts
+    /// loading the model at once, in its own thread.
     pub fn attach(&self, id: &str) -> Option<(Arc<Recording>, u64)> {
         self.expire();
         let mut all = self.all.lock().unwrap();
@@ -293,10 +293,24 @@ impl Recordings {
             wake: Condvar::new(),
             changed: watch::Sender::new(0),
         });
-        all.insert(id.to_string(), recording.clone());
         let (pool, worker) = (self.pool.clone(), recording.clone());
-        std::thread::spawn(move || transcribe(&pool, &worker));
+        let thread = std::thread::Builder::new().spawn(move || transcribe(&pool, &worker));
+        // A panic here, with the map locked, would end all dictation.
+        if let Err(e) = thread {
+            log(&format!("cannot start a thread: {e}"));
+            return None;
+        }
+        all.insert(id.to_string(), recording.clone());
         Some((recording, 1))
+    }
+
+    /// Whether a recording is not finished, or its client may still wait for the
+    /// result.
+    pub fn is_busy(&self) -> bool {
+        self.all.lock().unwrap().values().any(|recording| {
+            let state = recording.lock();
+            state.result.is_none() || state.connected
+        })
     }
 
     /// Ignored if another connection has continued the recording.
@@ -418,7 +432,8 @@ fn run_model(lease: &mut Lease, recording: &Recording) -> Result<Option<Done>, S
     if total > 0 && (total <= TAIL || !ends_sentence(&text)) {
         match worker.piece(tail.make_contiguous()) {
             Ok(end) if total > TAIL => restore_end(&mut text, &end),
-            Ok(end) if stops_early(&end, &text) => {}
+            // In less than that the live text is a guess, also in pure noise.
+            Ok(end) if total >= SHORT && stops_early(&end, &text) => {}
             Ok(end) => text = end,
             // The live text is complete; this pass only polishes it.
             Err(message) => {

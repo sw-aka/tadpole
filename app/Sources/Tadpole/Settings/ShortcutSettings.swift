@@ -22,6 +22,10 @@ struct ShortcutSettings: View {
         .task { await chooser.refresh() }
         if case .failed(let message) = key.state { Problem(message) }
         if let problem = chooser.problem { Problem(problem) }
+        Toggle(isOn: $settings.holdToTalk) {
+            Text("Hold to talk")
+            Text("Hold the shortcut while you talk, and let go to stop. A short press still starts and stops.")
+        }
     }
 }
 

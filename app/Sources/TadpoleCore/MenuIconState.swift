@@ -2,11 +2,11 @@ import Foundation
 
 /// What the menu bar icon says.
 public enum MenuIconState: Equatable, Sendable {
-    case idle, recording, transcribing, problem
+    case idle, recording, transcribing, finishing, problem
 
     /// Red always means that the microphone is on, so recording comes first.
-    public init(isRecording: Bool, isProcessing: Bool, hasProblem: Bool) {
-        self = isRecording ? .recording : isProcessing ? .transcribing : hasProblem ? .problem : .idle
+    public init(isRecording: Bool, isProcessing: Bool, isFinishing: Bool = false, hasProblem: Bool) {
+        self = isRecording ? .recording : isProcessing ? (isFinishing ? .finishing : .transcribing) : hasProblem ? .problem : .idle
     }
 
     public var label: String {
@@ -14,6 +14,7 @@ public enum MenuIconState: Equatable, Sendable {
         case .idle: "Tadpole"
         case .recording: "Tadpole, recording"
         case .transcribing: "Tadpole, transcribing"
+        case .finishing: "Tadpole, finishing"
         case .problem: "Tadpole, shortcut not available"
         }
     }

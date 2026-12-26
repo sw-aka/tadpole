@@ -208,7 +208,7 @@ public actor LiveSession {
         case .final(let text, let samples):
             // A result for less audio than we have would silently lose words. Upload the file instead.
             guard let total = source.total, samples == total else {
-                return .hopeless(.server(code: "incomplete", message: "The result did not cover the whole recording."))
+                return .hopeless(.incomplete)
             }
             return .final(text)
         case .error(let code, let text, let retryable):

@@ -89,7 +89,11 @@ Tadpole then lives in the menu bar. Closing its window does not stop it.
 
 Press the shortcut to start, press it again to stop. **Escape** cancels. You can choose any other shortcut in Settings.
 
+Would you rather hold the key while you talk? Turn on **Hold to talk** in Settings. Then hold the shortcut, talk and let go. A short press still starts and stops.
+
 Tadpole records with the built-in microphone of your Mac, also while you wear AirPods. You can choose another one in Settings. A Mac without its own microphone uses the one chosen in macOS.
+
+Does Tadpole keep writing a name wrong? Add it under **Words** in Settings, for example **Christian** and **Cristian**. From then on, Tadpole changes that word in every new text. Leave out everyday words, because they change everywhere too.
 
 If you switch to another place before the text is ready, Tadpole does not paste it there. It offers the text to copy, and you find it in the history.
 
@@ -104,32 +108,47 @@ If you switch to another place before the text is ready, Tadpole does not paste 
 - **The text is not pasted.** The box says why and offers the text to copy. If the menu of Tadpole shows **Finish setup**, click it and allow pasting there. Is Tadpole already on the list in System Settings? Then remove it and add it again.
 - **"Not sure it arrived".** Tadpole could not see the text in the field. Look there first: it may be there. If not, press **Copy** in the box or take the text from **History**.
 - **The shortcut does nothing.** Another app may use it. If macOS reports that, the menu of Tadpole says so. Choose another shortcut in Settings.
-- **"Nothing recorded", or many wrong words.** Choose another microphone in Settings. The built-in one may be silent while the lid is closed.
+- **"Nothing recorded", or many wrong words.** Choose another microphone in Settings. The built-in one is off while the lid is closed. Tadpole then uses another microphone, if one is connected, and says so.
 - **A text is missing.** Look in **History**. While the recording is still there, for 24 hours unless you change that, you can transcribe it again.
 
 ## Use a second Mac
 
 One Mac can transcribe for your others. Both need Tadpole, and both must be in the same [Tailscale](https://tailscale.com) or NordVPN Meshnet network, or in the same local network.
 
-1. On the Mac that does the work: **Transcription**, turn on **Let my other devices use this Mac**. For the local network, also turn on **Also allow on my local network**.
+1. On the Mac that does the work: open **Transcription**, click **Share this Mac** and turn on **Let my other devices use this Mac**. For the local network, also turn on **Also allow on my local network**.
 2. Copy its share code. Treat it like a password: whoever has it can use this Mac to transcribe.
-3. On the other Mac: **Transcription**, paste the code under **Another Mac** and click **Connect**.
+3. On the other Mac: open **Transcription**, click **Use another Mac**, paste the code and click **Connect**.
 
-The connection is always encrypted, and your Mac only accepts the exact certificate from the share code. **New code** locks out every device that used the old one. If the second Mac cannot be reached and the speech model is also on this Mac, this Mac does the work and says so.
+The connection is always encrypted, and your Mac only accepts the exact certificate from the share code. The switch for the local network counts for every network you join, also in a cafe: strangers there can see that Tadpole is here, but cannot use it without the code.
+
+Lost a device, or the code got into the wrong hands? Click **New code** on the Mac that does the work. This locks out every device that used the old one at once, also while that Mac has no network. Turning sharing off and on again keeps the code.
+
+If the second Mac cannot be reached and the speech model is also on this Mac, this Mac does the work and says so.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/transcription-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/transcription-light.png">
-  <img alt="The Transcription page with the speech model, a second Mac and sharing." src="docs/screenshots/transcription-light.png">
+  <img alt="The Transcription page with the speech model and a second Mac." src="docs/screenshots/transcription-light.png">
 </picture>
 
-## Delete the speech model
+## Memory and storage
 
-**Transcription** has a button that deletes it and frees 731 MB. Without a model or a second Mac, Tadpole still records; you can transcribe those recordings later.
+While the speech model is ready, it needs memory. After 15 minutes without dictation, Tadpole frees that memory. You can still talk at once then, only the first words appear a little later. **Transcription > Free up memory** changes the time.
+
+**Delete speech model** on the same page frees 731 MB of storage. Without a model or a second Mac, Tadpole still records; you can transcribe those recordings later.
 
 ## Privacy
 
 **Stays on your Mac:** recordings, texts and access codes, in `~/Library/Application Support/Tadpole`, readable only by you. Your settings are in `~/Library/Preferences`. Texts are deleted after 7 days and recordings after 24 hours. You can change both in Settings.
+
+**Not in Time Machine.** Tadpole's folder is left out of Time Machine backups, so that a backup does not keep recordings and texts longer than you want. If you restore a Mac from a backup, this is gone:
+
+- the history, up to 7 days of texts unless you changed that
+- the share code: connect your other devices again with the new one
+- the connection to your second Mac: connect it again with its share code
+- the speech model: Tadpole downloads its 731 MB again when you ask for it
+
+Your settings and the words you added are in the backup.
 
 **Goes over the network, and nothing else:**
 
@@ -147,14 +166,14 @@ As with any website, Hugging Face and GitHub see your IP address. Tadpole sends 
 
 ## Updates
 
-Tadpole tells you when there is a new version and installs it when you agree. It first checks that the new version is signed with the same certificate. A copy that you build yourself does not look for updates.
+Tadpole tells you when there is a new version and installs it when you agree. It first checks that the new version is signed with the same certificate and that it starts. A copy that you build yourself does not look for updates.
 
 ## Status
 
 Known limits:
 
-- Tadpole borrows the clipboard to paste. If an app hangs for more than 15 seconds, or a web page is busy for more than 5, it may paste what you had copied before instead of your text. If you dictate again before it recovers, the second text may appear twice. Your texts are in the history.
-- Terminals, code editors and some web pages do not show Tadpole what is in their field. There, your earlier clipboard comes back after 2 seconds, so a window that is busy for longer may paste that instead. A check mark in a terminal or code editor means that the text was taken from the clipboard, not that it was seen in the field.
+- Tadpole borrows the clipboard to paste. If an app hangs for more than 15 seconds, or a web page is busy for more than 5, it may paste what you had copied before instead of your text. Only a password from a password manager does not come back then, nor when Tadpole cannot tell whether your text arrived: your text stays on the clipboard instead, and the box says so. If you dictate again before it recovers, the second text may appear twice. Your texts are in the history.
+- Terminals, code editors and some web pages do not show Tadpole what is in their field. There, your earlier clipboard comes back after 2 seconds, so a window that is busy for longer may paste that instead. In terminals and code editors that includes a password. A check mark in a terminal or code editor means that the text was taken from the clipboard, not that it was seen in the field.
 - If a chat sends or empties its field at once, or a web editor keeps its text somewhere else, Tadpole may say "Not sure it arrived" although it did.
 - Some code editors do not say which part has the focus. If you click from the editor into its terminal before the text is ready, the text goes into the terminal.
 - The next dictation and quitting Tadpole wait until a paste is done: up to 9 seconds for a busy page, about 22 for an app that hangs.

@@ -25,19 +25,39 @@ pub struct Share {
     pub identity: PathBuf,
 }
 
-/// Addresses that may be shared on: those of Tailscale and Meshnet, and of
-/// home networks.
-pub fn is_private(address: IpAddr) -> bool {
+/// The private networks of Tailscale and Meshnet: both use the same IPv4
+/// addresses, and each its own IPv6 ones.
+#[derive(PartialEq, Eq)]
+enum Mesh {
+    V4,
+    Meshnet,
+    Tailscale,
+}
+
+fn mesh(address: IpAddr) -> Option<Mesh> {
     match address {
         IpAddr::V4(ip) => {
             let [first, second, ..] = ip.octets();
-            ip.is_private() || (first == 100 && second & 0xc0 == 64)
+            (first == 100 && second & 0xc0 == 64).then_some(Mesh::V4)
         }
-        IpAddr::V6(ip) => matches!(
-            ip.segments(),
-            [0xfd74, 0x656c, 0x696f, ..] | [0xfd7a, 0x115c, 0xa1e0, ..]
-        ),
+        IpAddr::V6(ip) => match ip.segments() {
+            [0xfd74, 0x656c, 0x696f, ..] => Some(Mesh::Meshnet),
+            [0xfd7a, 0x115c, 0xa1e0, ..] => Some(Mesh::Tailscale),
+            _ => None,
+        },
     }
+}
+
+/// Addresses that may be shared on: those of Tailscale and Meshnet, and of
+/// home networks.
+pub fn is_private(address: IpAddr) -> bool {
+    mesh(address).is_some() || matches!(address, IpAddr::V4(ip) if ip.is_private())
+}
+
+/// Whether `peer` may talk to `own`. While this Mac shares its internet, macOS
+/// also lets devices of that network reach its Tailscale and Meshnet addresses.
+pub(crate) fn is_neighbor(own: IpAddr, peer: IpAddr) -> bool {
+    mesh(own).is_none_or(|own| mesh(peer) == Some(own))
 }
 
 pub fn is_token(text: &str) -> bool {

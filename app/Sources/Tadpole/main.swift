@@ -25,7 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let paths = options.paths
             try paths.prepare()
             // A second copy would fight over the key and the files. Show the first one instead.
-            guard let lock = InstanceLock(url: paths.lock) else {
+            guard let lock = try InstanceLock(url: paths.lock) else {
                 NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
                     .first { $0 != .current }?.activate()
                 return NSApp.terminate(nil)
@@ -71,14 +71,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.center.acceptsRecordings = false
         model.updates.isQuitting = true
         Task {
-            await model.updates.quit()
-            await model.saveFields()
-            await model.center.prepareToQuit()
-            await model.engines.stop()
+            let unsaved = await model.quit()
             Focus.restNow()
+            if !unsaved.isEmpty { offer(unsaved) }
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
+    }
+
+    /// The last chance to keep them.
+    private func offer(_ texts: [String]) {
+        let alert = NSAlert()
+        alert.messageText = texts.count == 1 ? "A text could not be saved" : "\(texts.count) texts could not be saved"
+        alert.informativeText = "The disk may be full. Copy the text and paste it somewhere else. The recording is still in History, where you can transcribe it again."
+        alert.addButton(withTitle: "Copy and Quit")
+        alert.addButton(withTitle: "Quit")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn { SystemClipboard.shared.write(texts.joined(separator: "\n\n")) }
     }
 }
 

@@ -20,6 +20,8 @@ public protocol Clipboard: AnyObject {
     func write(_ text: String, isPassing: Bool)
     /// Returns false, without having changed anything, if the contents cannot be put back completely.
     func restore(_ saved: Saved) -> Bool
+    /// Marked by a password manager.
+    func isSecret(_ saved: Saved) -> Bool
 }
 
 /// How macOS treats this app when it reads the clipboard.
@@ -67,8 +69,10 @@ public enum PasteTarget: Equatable, Sendable {
     case notEditable
     /// Web pages, remote desktops: paste, but it may not arrive.
     case unknown
-    /// A password field, or another app has secure input on.
+    /// A password field, or the app has secure input on.
     case secure
+    /// A terminal that lets no other app see the keys. The user chose that in its menu.
+    case secureTerminal
     /// The focus is no longer where it was when the user stopped talking.
     case moved
 }
@@ -133,8 +137,8 @@ public final class ClipboardPaste<Board: Clipboard> {
     public var hangTime: TimeInterval = 15
     /// Apps that hung to the end. They still have a Command-V to handle, and a second one would paste the next text twice.
     private var unhandled: Set<Int32> = []
-    /// When a text was last given up on. Its Command-V may still be waiting, right before or after the one of the next text.
-    private var unprovenAt: TimeInterval?
+    /// When a text was last given up on, by app. Its Command-V may still be waiting, right before or after the one of the next text.
+    private var unproven: [Int32?: TimeInterval] = [:]
 
     public init(board: Board) { self.board = board }
 
@@ -159,18 +163,21 @@ public final class ClipboardPaste<Board: Clipboard> {
         let first = await check()
         if let reason = Self.refusal(first) { return .notPasted(reason) }
         let last = await previous()
-        var state = await field(text)
+        var state = await field(text), isClear = first == .editable
 
         // Saving can take a moment, and so can looking at the focus. What the user copies meanwhile must be saved too.
         var found: (saved: SavedClipboard<Board.Saved>, target: PasteTarget)?
-        for _ in 0..<3 where found == nil {
+        for _ in 0..<4 where found == nil {
             let count = board.changeCount
             let saved = board.save()
             // An app can miss one question. Without this state nothing could be proven later.
-            if state == nil, first == .editable { state = await field(text) }
+            if state == nil { state = await field(text) }
             let target = await check()
             if let reason = Self.refusal(target) { return .notPasted(reason) }
-            if board.changeCount == count { found = (saved, target) }
+            // The app tells about its field only now, so it is asked once more. A check mark needs the state before the paste.
+            let isLate = target == .editable && !isClear && state == nil
+            isClear = target == .editable
+            if board.changeCount == count, !isLate { found = (saved, target) }
         }
         guard let (saved, target) = found else { return .notPasted("Not pasted. The clipboard keeps changing.") }
         let before = state, joined = PasteRule.joined(text, after: last ?? before?.text.last)
@@ -196,8 +203,9 @@ public final class ClipboardPaste<Board: Clipboard> {
         }
         let stillHangs = await waitForAnswer { readAt != nil }
         guard let readAt else {
-            unprovenAt = uptime()
-            let result = notPasted(stillHangs ? Delivery.notAnswering : Delivery.notTaken, saved, offered, text)
+            unproven[app] = uptime()
+            // A field takes every paste, so there the Command-V is still to come. Where the focus is unclear, nobody knows.
+            let result = notPasted(stillHangs ? Delivery.notAnswering : Delivery.notTaken, saved, offered, text, isPending: true)
             // Asked again, because the wait also ends when the user copies something.
             if let app, await isHanging() { unhandled.insert(app) }
             return result
@@ -241,12 +249,18 @@ public final class ClipboardPaste<Board: Clipboard> {
         let isUnhandled = hangsOn && target == .editable && !proof.isFound
         if let app, isUnhandled { unhandled.insert(app) }
         while uptime() < readAt + shortest { try? await Task.sleep(for: .milliseconds(5)) }
-        if proof.isFound, let unprovenAt, uptime() < unprovenAt + 60 {
+        unproven = unproven.filter { uptime() < $0.value + 60 }
+        if proof.isFound, !unproven.isEmpty {
             taken()
             let end = uptime() + blindTime
             while board.changeCount == offered, uptime() < end { try? await Task.sleep(for: .milliseconds(5)) }
         }
-        unprovenAt = (isReadable || target == .unknown) && !proof.isFound ? uptime() : nil
+        // Proof means that this app is through with its keys. It says nothing about others.
+        if proof.isFound { unproven[app] = nil } else if isReadable || target == .unknown { unproven[app] = uptime() }
+        let isPending = !proof.isFound && (isReadable || hangsOn || target == .unknown)
+        if isPending, let note = keepSecret(saved, offered, joined) {
+            return .notPasted((isReadable ? Delivery.notShown : Delivery.notTold) + note)
+        }
         let isBack = putBack(saved, offered, text)
         if proof.isFound || target == .editable && !isReadable && !isUnhandled { taken() }
         guard isTaken, !isUnhandled || proof.isFound else {
@@ -262,8 +276,17 @@ public final class ClipboardPaste<Board: Clipboard> {
 
     private static var gone: String { " Your earlier clipboard is gone." }
 
-    private func notPasted(_ reason: String, _ saved: SavedClipboard<Board.Saved>, _ offered: Int, _ text: String) -> Delivery {
-        .notPasted(reason + (putBack(saved, offered, text) ? "" : Self.gone))
+    /// A copied password does not come back while a Command-V may still be waiting, because it would land in that app,
+    /// maybe in plain sight. The text stays instead: it is what the app was meant to get. Nil if there is no password.
+    private func keepSecret(_ saved: SavedClipboard<Board.Saved>, _ offered: Int, _ text: String) -> String? {
+        guard board.changeCount == offered, case .contents(let contents) = saved, board.isSecret(contents) else { return nil }
+        board.write(text, isPassing: true)
+        return " Your copied password is gone."
+    }
+
+    private func notPasted(_ reason: String, _ saved: SavedClipboard<Board.Saved>, _ offered: Int, _ text: String, isPending: Bool = false) -> Delivery {
+        if isPending, let note = keepSecret(saved, offered, text) { return .notPasted(reason + note) }
+        return .notPasted(reason + (putBack(saved, offered, text) ? "" : Self.gone))
     }
 
     /// Returns false if the old contents are lost. Then the text stays there, as real text that outlives this app.
@@ -281,6 +304,7 @@ public final class ClipboardPaste<Board: Clipboard> {
         case .notEditable: return "Not pasted. No text field here."
         case .moved: return "Not pasted. You moved to another place."
         case .secure: return "Not pasted. Password field active."
+        case .secureTerminal: return "Not pasted. Secure Keyboard Entry is on."
         }
     }
 }

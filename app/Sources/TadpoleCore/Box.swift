@@ -60,6 +60,9 @@ public struct BoxMessage: Equatable, Sendable {
             .later("An earlier recording was not transcribed, see history.", note: "Earlier one not transcribed")
     }
 
+    /// Tadpole is about to quit, but an app has not taken its text yet.
+    public static let quitting = BoxMessage(["Finishing the last paste, then quitting."])
+
     public static func cancelled(hasAudio: Bool) -> BoxMessage {
         BoxMessage([hasAudio ? "Cancelled. Audio is in history." : "Cancelled."], note: "Last one cancelled")
     }
@@ -128,6 +131,8 @@ public final class BoxModel: ObservableObject {
     @Published public internal(set) var note: String?
     /// False until the microphone delivers its first sound.
     @Published public internal(set) var isLive = false
+    /// The words are there already, and only the end of the recording is left. So "Transcribing" would promise too long a wait.
+    @Published public internal(set) var isFinishing = false
     /// The text takes so long that the box says how much time is left.
     @Published public internal(set) var isLongWait = false
     @Published public internal(set) var progress = ProgressEstimator()
@@ -150,6 +155,7 @@ public final class BoxModel: ObservableObject {
         lines = []
         breaker = newBreaker()
         isLive = false
+        isFinishing = false
         isLongWait = false
         progress = ProgressEstimator()
         voice.reset()
@@ -175,7 +181,7 @@ public final class BoxModel: ObservableObject {
         switch mode {
         case .hidden: return nil
         case .recording: return .recording(isLive: isLive, seconds: seconds, hasWords: showsWords && !lines.isEmpty, note: note)
-        case .processing: return .processing(isLong: isLongWait, progress: progress, note: note, measure)
+        case .processing: return .processing(isLong: isLongWait, isFinishing: isFinishing && showsWords, progress: progress, note: note, measure)
         case .pasted: return .done("Pasted", measure)
         case .copied: return .done("Copied", measure)
         case .message(let message): return .message(message, measure)
@@ -219,7 +225,7 @@ public struct BoxFace: Equatable, Sendable {
     /// For VoiceOver, where the box itself has no text for it.
     public private(set) var status: String?
 
-    public static let transcribing = "Transcribing"
+    public static let transcribing = "Transcribing", finishing = "Finishing"
     public static let small = CGSize(width: 188, height: 40)
     public static let open = CGSize(width: 340, height: 96)
     public static let padding: CGFloat = 16
@@ -250,15 +256,16 @@ public struct BoxFace: Equatable, Sendable {
         return face
     }
 
-    static func processing(isLong: Bool, progress: ProgressEstimator, note: String?, _ measure: Measure) -> BoxFace {
+    static func processing(isLong: Bool, isFinishing: Bool = false, progress: ProgressEstimator, note: String?, _ measure: Measure) -> BoxFace {
         var face = BoxFace(size: small)
         face.showsCloseOnHover = true
         face.closeLabel = "Close. The text goes to history"
-        face.status = transcribing
+        let status = isFinishing ? finishing : transcribing
+        face.status = status
         face.line = .progress(progress.fraction ?? 0)
         face.pace = progress.pace
         let left = isLong ? ProgressEstimator.text(secondsLeft: progress.secondsLeft) : nil
-        let label = note ?? left ?? transcribing
+        let label = note ?? left ?? status
         face.label = label
         face.countsDown = label == left
         // As wide as the widest of the usual ones, so that nothing moves when a digit goes or the minutes become seconds.

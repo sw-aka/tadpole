@@ -7,13 +7,14 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::process::Command;
 
 use crate::engine::{Pool, RATE};
+use crate::log;
 
 /// Longest piece given to the model; a cut goes into the quietest pause in the
 /// last `SEARCH` samples, so it falls between words.
@@ -25,8 +26,23 @@ const WINDOW: usize = RATE / 50;
 /// What a cut leaves over at least. The model hears a single word badly.
 const REST: usize = 5 * RATE;
 const AFCONVERT: &str = "/usr/bin/afconvert";
+const SANDBOX: &str = "/usr/bin/sandbox-exec";
+/// What afconvert may do with a file that someone sent: read it, write the
+/// result and find Apple's decoders. No network, no other file or program.
+const PROFILE: &str = r#"(version 1)
+(deny default)
+(import "system.sb")
+(allow process-exec (literal "/usr/bin/afconvert"))
+(allow mach-lookup (global-name "com.apple.audio.AudioComponentRegistrar"))
+(allow file-read* (literal (param "INPUT")))
+(allow file-read* file-write* (literal (param "OUTPUT")))
+"#;
+/// A silent AAC file has some of these.
+const SILENCE: [u8; 11] = *b"\xff\xf9\x60\x60\x01\x60\0\0\xd0\0\x07";
 /// afconvert is killed when its output stops growing for this long.
 const STALL: Duration = Duration::from_secs(60);
+/// With less free than this, a failed conversion is blamed on the disk.
+const FULL: u64 = 16 << 20;
 /// Longest audio accepted. A small file can decode to a huge one.
 pub const MAX_HOURS: u64 = 12;
 const MAX_SAMPLES: u64 = MAX_HOURS * 3600 * RATE as u64;
@@ -146,6 +162,16 @@ pub enum DecodeError {
     Internal(String),
 }
 
+impl From<std::io::Error> for DecodeError {
+    fn from(e: std::io::Error) -> Self {
+        use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+        match e.kind() {
+            StorageFull | QuotaExceeded => Self::NoSpace,
+            _ => Self::Internal(e.to_string()),
+        }
+    }
+}
+
 /// A temp file with 16 kHz mono PCM16 samples in it.
 pub struct Audio {
     file: TempFile,
@@ -163,13 +189,13 @@ impl Audio {
 /// Turns an upload into samples. What our own app sends already is that and
 /// is used as it is.
 pub async fn decode(upload: TempFile, scratch: &Scratch) -> Result<Audio, DecodeError> {
-    let internal = |e: std::io::Error| DecodeError::Internal(e.to_string());
-    let (file, plain) = match plain_wav(upload.path()).map_err(internal)? {
+    let (file, plain) = match plain_wav(upload.path())? {
         Some(plain) => (upload, plain),
         None => {
             let program = Path::new(AFCONVERT);
-            let wav = convert(program, &upload, scratch, MAX_SAMPLES * 2, STALL).await?;
-            let plain = plain_wav(wav.path()).map_err(internal)?;
+            let confined = can_confine(scratch).await?;
+            let wav = convert(program, confined, &upload, scratch, MAX_SAMPLES * 2, STALL).await?;
+            let plain = plain_wav(wav.path())?;
             (wav, plain.ok_or(DecodeError::Unreadable)?)
         }
     };
@@ -231,10 +257,36 @@ fn plain_wav(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
     Ok(None)
 }
 
+/// Whether afconvert works in its sandbox on this macOS, which could change.
+/// Found out with a file of our own and never from a run with the file of
+/// someone else, because that could end in any way to get a run without it.
+async fn can_confine(scratch: &Scratch) -> Result<bool, DecodeError> {
+    static KNOWN: AtomicBool = AtomicBool::new(false);
+    if KNOWN.load(Ordering::Relaxed) {
+        return Ok(true);
+    }
+    let sample = scratch.file()?;
+    std::fs::write(sample.path(), SILENCE.repeat(4))?;
+    let program = Path::new(AFCONVERT);
+    let works = Path::new(SANDBOX).exists()
+        && match convert(program, true, &sample, scratch, 1 << 20, STALL).await {
+            Ok(wav) => plain_wav(wav.path())?.is_some(),
+            Err(DecodeError::Unreadable) => false,
+            Err(e) => return Err(e),
+        };
+    if works {
+        KNOWN.store(true, Ordering::Relaxed);
+    } else {
+        log("macOS does not run afconvert in a sandbox; going on without");
+    }
+    Ok(works)
+}
+
 /// Runs afconvert, which recognizes the format by content: uploads have no
 /// file name extension.
 async fn convert(
     program: &Path,
+    confined: bool,
     upload: &TempFile,
     scratch: &Scratch,
     max_bytes: u64,
@@ -243,9 +295,12 @@ async fn convert(
     // Without `--mix` only the left channel of a stereo file is kept. With it
     // afconvert refuses audio that already has the wanted format.
     for mix in [&["--mix"][..], &[]] {
-        let wav = scratch.file();
-        let wav = wav.map_err(|e| DecodeError::Internal(e.to_string()))?;
-        let mut command = Command::new(program);
+        let wav = scratch.file()?;
+        let mut command = if confined {
+            confine(program, upload.path(), wav.path())?
+        } else {
+            Command::new(program)
+        };
         command
             .args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1", "--no-filler"])
             .args(mix)
@@ -254,7 +309,24 @@ async fn convert(
             return Ok(wav);
         }
     }
+    // afconvert does not say why it failed.
+    if free_space(&scratch.0).is_some_and(|free| free < FULL) {
+        return Err(DecodeError::NoSpace);
+    }
     Err(DecodeError::Unreadable)
+}
+
+/// `program` in the sandbox, without its arguments. It keeps the process id.
+fn confine(program: &Path, input: &Path, output: &Path) -> std::io::Result<Command> {
+    let mut command = Command::new(SANDBOX);
+    for (name, path) in [("INPUT=", input), ("OUTPUT=", output)] {
+        // The sandbox compares real paths, and temp directories have links.
+        let mut value = std::ffi::OsString::from(name);
+        value.push(path.canonicalize()?);
+        command.arg("-D").arg(value);
+    }
+    command.args(["-p", PROFILE]).arg(program);
+    Ok(command)
 }
 
 /// Waits for a converter that writes to `output`; true if it succeeded.

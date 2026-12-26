@@ -9,7 +9,12 @@ final class HotKeys: ObservableObject {
     @Published private(set) var problem: String?
     /// Set while macOS itself uses the dictation key. Claiming it reports no error then.
     @Published private(set) var clash: String?
-    var onDictate: () -> Void = {}
+    /// Returns whether this press began a recording.
+    var onDictate: () -> Bool = { false }
+    /// Whether the user turned hold to talk on. Otherwise only presses count.
+    var allowsHold: () -> Bool = { false }
+    /// The key that began the recording was held and is let go now.
+    var onLetGo: () -> Void = {}
     var onEscape: () -> Void = {}
     /// How the problem calls the key.
     var name: (HotKey) -> String = KeyNames.name
@@ -20,6 +25,13 @@ final class HotKeys: ObservableObject {
     private var escape: EventHotKeyRef?
     private var retry: Timer?
     private var lastPress = -TimeInterval.infinity
+    private var hold = HoldToTalk()
+    private var lastLetGo = -TimeInterval.infinity
+    private var watching: Task<Void, Never>?
+    /// Escape together with the modifiers of the shortcut, which are down while it is held.
+    private var heldEscape: EventHotKeyRef?
+    /// Only what the keyboard itself says. Tests press their own keys.
+    var isKeyDown: (UInt32) -> Bool = { CGEventSource.keyState(.hidSystemState, key: CGKeyCode($0)) }
     private static weak var shared: HotKeys?
     /// False in developer modes: the real app may be running and needs its keys.
     private let isActive: Bool
@@ -27,15 +39,15 @@ final class HotKeys: ObservableObject {
     init(isActive: Bool) {
         self.isActive = isActive
         Self.shared = self
-        var type = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        let types = [kEventHotKeyPressed, kEventHotKeyReleased].map { EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0)) }
         InstallEventHandler(GetEventDispatcherTarget(), { _, event, _ in
             var id = EventHotKeyID()
             GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
                               MemoryLayout<EventHotKeyID>.size, nil, &id)
-            let slot = id.id
-            MainActor.assumeIsolated { HotKeys.shared?.pressed(slot) }
+            let slot = id.id, isPress = GetEventKind(event) == UInt32(kEventHotKeyPressed), time = GetEventTime(event)
+            MainActor.assumeIsolated { isPress ? HotKeys.shared?.pressed(slot, at: time) : HotKeys.shared?.released(slot, at: time) }
             return noErr
-        }, 1, &type, nil, nil)
+        }, types.count, types, nil, nil)
     }
 
     func use(_ key: HotKey) {
@@ -59,22 +71,74 @@ final class HotKeys: ObservableObject {
 
     func resume() { register() }
 
+    /// Escape is only taken while recording. The end of a recording is also the end of holding the key.
     func setEscape(_ active: Bool) {
-        if !active { release(&escape) } else if escape == nil {
+        if !active {
+            release(&escape)
+            endHold()
+        } else if escape == nil {
             _ = register(.escape, slot: .escape, exclusive: false, into: &escape)
         }
     }
 
-    private func pressed(_ slot: UInt32) {
+    /// `time` is the one of the event, as in `GetCurrentEventTime`.
+    func pressed(_ slot: UInt32, at time: TimeInterval) {
         switch Slot(rawValue: slot) {
         case .dictate:
             // A worn key can bounce. Nobody means to start and stop within a fifth of a second.
-            guard uptime() - lastPress > 0.2 else { return }
+            guard uptime() - max(lastPress, lastLetGo) > 0.2 else { return }
             lastPress = uptime()
-            onDictate()
+            guard onDictate(), allowsHold(), let key else { return }
+            hold.begin(at: time)
+            watch(key)
         case .escape: onEscape()
         case nil: break
         }
+    }
+
+    func released(_ slot: UInt32, at time: TimeInterval) {
+        guard Slot(rawValue: slot) == .dictate else { return }
+        if hold.release(at: time) { letGo() } else { endHold() }
+    }
+
+    /// Looks at the key until it is let go, because macOS may not report that. The recording has started already.
+    private func watch(_ key: HotKey) {
+        watching?.cancel()
+        watching = Task { [weak self] in
+            while !Task.isCancelled, let self, self.look(key) { try? await Task.sleep(for: .milliseconds(50)) }
+        }
+    }
+
+    /// Returns whether to look again.
+    private func look(_ key: HotKey) -> Bool {
+        let time = GetCurrentEventTime()
+        if hold.look(isDown: isKeyDown(key.keyCode), at: time) {
+            letGo()
+            return false
+        }
+        if hold.isHeld(at: time), heldEscape == nil, let escape = Self.escape(whileHolding: key) {
+            _ = register(escape, slot: .escape, exclusive: false, into: &heldEscape)
+        }
+        return hold.needsLook(at: time)
+    }
+
+    /// Escape as it arrives while the shortcut is down. Not with Command: Option + Command + Escape is Force Quit.
+    static func escape(whileHolding key: HotKey) -> HotKey? {
+        let escape = HotKey(keyCode: HotKey.escape.keyCode, modifiers: key.modifiers)
+        return key.modifiers == 0 || key.modifiers & UInt32(cmdKey) != 0 || escape == key ? nil : escape
+    }
+
+    private func letGo() {
+        lastLetGo = uptime()
+        endHold()
+        onLetGo()
+    }
+
+    private func endHold() {
+        hold.end()
+        watching?.cancel()
+        watching = nil
+        release(&heldEscape)
     }
 
     private func register() {

@@ -22,6 +22,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::http::HEADER_WAIT;
 use crate::log;
+use crate::sharing::is_neighbor;
 
 /// For each listener, so other devices cannot use up the places of this Mac.
 const MAX_CONNECTIONS: usize = 200;
@@ -226,8 +227,12 @@ pub async fn serve(
         failures = 0;
         let _ = stream.set_nodelay(true);
         // Our own listener has one kind of client: this Mac.
-        if tls.is_some() && open.of(peer.ip()) >= MAX_PER_PEER {
-            continue;
+        if tls.is_some() {
+            let own = stream.local_addr().map(|a| a.ip());
+            let stranger = own.is_ok_and(|own| !is_neighbor(own, peer.ip()));
+            if stranger || open.of(peer.ip()) >= MAX_PER_PEER {
+                continue;
+            }
         }
         if places.available_permits() == 0 {
             open.make_room();

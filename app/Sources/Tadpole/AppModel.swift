@@ -89,6 +89,7 @@ final class AppModel: ObservableObject {
             play: { if settings.sounds { sounds.play($0) } })
         // VoiceOver first reads the message, and then has to find the button.
         environment.copyTime = { max(TimeInterval(settings.copySeconds), NSWorkspace.shared.isVoiceOverEnabled ? 20 : 0) }
+        environment.words = { settings.wordList }
         environment.copy = { (clipboard ?? .shared).write($0) }
         center = DictationCenter(paths: paths, store: store, environment: environment)
         center.recover { settings.retention }
@@ -127,7 +128,12 @@ final class AppModel: ObservableObject {
         for warning in [hotKeys.$problem, hotKeys.$clash] {
             warning.removeDuplicates().dropFirst().compactMap { $0 }.sink { [weak self] in self?.announce($0) }.store(in: &bag)
         }
-        hotKeys.onDictate = { [weak self] in self?.toggle() }
+        hotKeys.onDictate = { [weak self] in
+            self?.toggle()
+            return self?.center.isRecording == true
+        }
+        hotKeys.allowsHold = { settings.holdToTalk }
+        hotKeys.onLetGo = { [weak self] in self?.center.stop() }
         hotKeys.onEscape = { [weak self] in self?.center.cancel() }
 
         purgeTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
@@ -141,6 +147,7 @@ final class AppModel: ObservableObject {
                 if let key = self?.dictationKey, key.state == .on { Task { await key.refresh() } }
             }.store(in: &bag)
         self.updates.allowRecording = { [center] in center.acceptsRecordings = $0 }
+        self.updates.isServingOthers = { [engines] in await engines.isServingOthers() }
         self.updates.isBusy = { [center] in center.isRecording || center.isProcessing || !center.retranscribing.isEmpty }
     }
 
@@ -183,6 +190,16 @@ final class AppModel: ObservableObject {
     /// Saves everything typed in Settings, before the app quits.
     func saveFields() async {
         for number in numbers { await number.flush() }
+    }
+
+    /// Everything that has to be done before the app ends. The order counts: settings can need the speech helper, and a recording that is
+    /// cut off or cancelled must not be blamed on a helper that has already ended. Returns texts that could not be saved.
+    func quit() async -> [String] {
+        await updates.quit()
+        await saveFields()
+        let unsaved = await center.prepareToQuit()
+        await engines.stop(continuesDownload: updates.isInstalled)
+        return unsaved
     }
 
     func purge() { center.purge(settings.retention) }

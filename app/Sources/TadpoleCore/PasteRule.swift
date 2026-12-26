@@ -105,6 +105,19 @@ public enum PasteRule {
         }
     }
 
+    public enum SecureInput: CaseIterable, Sendable {
+        case off, front, other, unclear
+    }
+
+    /// Whether a password may be typed right now, which must never get dictated text. Some apps forget to turn secure input off
+    /// again, which must not stop pasting everywhere: a field that says it is an ordinary one is enough if another app did it.
+    /// Not in a terminal, where a question for a password looks like any other text.
+    public static func secure(_ app: FrontApp, _ focus: Focus, isPassword: Bool, input: SecureInput) -> PasteTarget? {
+        if isPassword { return .secure }
+        if input == .off || input == .other && focus == .text && app != .terminal { return nil }
+        return app == .terminal ? .secureTerminal : .secure
+    }
+
     /// Digits and signs like # can become one, so only what is shown as one counts.
     private static func isEmoji(_ character: Character) -> Bool {
         character.unicodeScalars.contains { $0.properties.isEmojiPresentation || $0 == "\u{FE0F}" }

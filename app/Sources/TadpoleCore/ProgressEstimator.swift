@@ -4,10 +4,11 @@ import Foundation
 /// - `tick`, once a second, is the only thing that changes the time shown. It falls about as fast as the clock, and faster or
 ///   slower while it is not right: the more it is wrong, the faster. So an error is gone before the end, without a jump.
 /// - It only jumps up, when the reports have said for three ticks that the wait is clearly longer.
-/// - Without reports it stops at two thirds of what the last one said. So it never reaches the end by itself.
+/// - Without reports it stops at two thirds of what the last one said, or one usual gap before that, so that it does not reach
+///   the end by itself. When nothing has come for 15 s, nobody knows the time, and it goes away until the work goes on.
 public struct ProgressEstimator: Equatable, Sendable {
     public private(set) var fraction: Double?
-    /// What to show. Nil until a tick finds an estimate.
+    /// What to show. Nil until a tick finds an estimate, and during a stall.
     public internal(set) var secondsLeft: Double?
     /// Between the last two reports that moved, for a bar that moves evenly.
     public private(set) var pace = 0.0
@@ -26,6 +27,9 @@ public struct ProgressEstimator: Equatable, Sendable {
     private var estimate: Estimate?
     private var ticked: TimeInterval?
     private var longer = 0
+    /// Set by a stall: from when on the reports have to keep coming, before a time is shown again.
+    private var resumed: TimeInterval?
+    private var isStalled = false, stalls = 0
 
     public init() {}
 
@@ -61,15 +65,29 @@ public struct ProgressEstimator: Equatable, Sendable {
     public mutating func tick(at time: TimeInterval) {
         let passed = max(0, time - (ticked ?? time))
         ticked = time
-        guard let estimate else { return }
-        let least = estimate.left / 1.5, expected = max(least, estimate.left - max(0, time - estimate.time))
+        guard let estimate, let last else { return }
+        // A long file on a slow Mac has long gaps between its reports. Those are no stall.
+        let gap = usual ?? 0, silence = time - last.time
+        if silence >= max(Self.stall, 3 * gap) {
+            if !isStalled { stalls += 1 }
+            (secondsLeft, longer, resumed, isStalled) = (nil, 0, nil, true)
+            return
+        }
+        if isStalled {
+            // Work that comes in jerks would make the time come and go, so each stall has to be over for longer.
+            if silence > max(2, 2 * gap) { resumed = nil } else if resumed == nil { resumed = time }
+            guard let resumed, time - resumed >= Self.steady * Double(stalls) else { return }
+            isStalled = false
+        }
+        let least = max(0, min(estimate.left / 1.5, estimate.left - gap)), expected = max(least, estimate.left - max(0, time - estimate.time))
         guard let shown = secondsLeft else {
             // Right before the end, "Transcribing" stays. Another text would only flash.
             if expected >= Self.almost { secondsLeft = expected.rounded() }
             return
         }
         let ratio = shown / max(expected, 1), speed = abs(shown - expected) <= 1 ? 1 : max(ratio * ratio, 1 / 1.5)
-        let next = max(shown - passed * speed, min(shown, least))
+        // After a sudden change it glides, at most a sixth of the time in a tick, or 3 s near the end.
+        let next = max(shown - passed * min(speed, max(3, shown / 6)), min(shown, least))
         // Back from "Almost done" only for a wait that is really long again.
         longer = expected > max(next * 1.5 + 3, shown <= Self.almost ? 10 : 0) ? longer + 1 : 0
         if longer >= 3 {
@@ -80,15 +98,16 @@ public struct ProgressEstimator: Equatable, Sendable {
         }
     }
 
-    private static let almost = 2.5
+    private static let almost = 2.5, stall = 15.0, steady = 5.0
 
     /// Whole seconds at the end, steps of five before, then minutes. These begin at 90 s: "2 min" for 61 s would be twice the truth,
-    /// and "60 s" would come a second later.
+    /// and "60 s" would come a second later. Hours from 100 minutes on, because the box has room for two digits.
     public static func text(secondsLeft: Double?) -> String? {
         guard let seconds = secondsLeft else { return nil }
         if seconds < almost { return "Almost done" }
         if seconds < 20.5 { return "About \(Int(seconds.rounded())) s left" }
         if seconds <= 90 { return "About \(Int((seconds / 5).rounded(.up)) * 5) s left" }
-        return "About \(Int((seconds / 60).rounded())) min left"
+        let minutes = Int((seconds / 60).rounded())
+        return minutes < 100 ? "About \(minutes) min left" : "About \(Int((seconds / 3600).rounded())) h left"
     }
 }

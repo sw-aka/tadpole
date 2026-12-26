@@ -19,8 +19,7 @@ struct TranscriptionView: View {
                 }
             }
             ThisMacSection(engines: engines, models: models, unload: model.unloadMinutes)
-            ServerSection(engines: engines, models: models, entry: model.codeEntry)
-            SharingSection(engines: engines, models: models, copy: model.clipboard.writeConcealed, announce: model.announce)
+            SecondMacSection(engines: engines, models: models, entry: model.codeEntry, copy: model.clipboard.writeConcealed, announce: model.announce)
         }
         .formStyle(.grouped)
         .task { if engines.server != nil { await engines.checkServer() } }
@@ -63,24 +62,14 @@ private struct ThisMacSection: View {
         Section {
             VStack(alignment: .leading, spacing: 8) {
                 InfoRow(symbol: "laptopcomputer", title: "Speech model", detail: "\(models.model.title). \(detail)") {
-                    if isDeleting { ProgressView().controlSize(.small).accessibilityLabel("Deleting") }
                     if hasPart { Button("Discard", role: .destructive) { models.discard() }.help("Delete the part that is already here") }
                     if let action = status.action { ModelButton(models: models, action: action) }
-                    if models.state == .ready {
-                        Button("Delete") { asksToDelete = true }.disabled(isDeleting).accessibilityLabel("Delete the speech model")
-                            .confirmationDialog("Delete the speech model?", isPresented: $asksToDelete) {
-                                Button("Delete", role: .destructive, action: delete)
-                            } message: {
-                                Text(Consequence.deletingModel(size: models.model.size, server: engines.server?.name, isSharing: engines.sharing != .off))
-                            }
-                    }
                 }
                 DownloadBar(status: status)
                 if status.isProblem { Problem(status.text) }
                 if [.download, .resume, .retry].contains(status.action) { LicenseLine(model: models.model) }
             }
             if case .failed(let message) = engines.local { Problem(message) }
-            if let problem { Problem(problem) }
             if models.state == .ready {
                 Picker("Free up memory", selection: Binding(get: { engines.unloadMinutes }, set: { unload.text = "\($0)"; unload.commit() })) {
                     ForEach(Set(Self.choices + [engines.unloadMinutes]).subtracting([0]).sorted(), id: \.self) {
@@ -89,7 +78,18 @@ private struct ThisMacSection: View {
                     Text("Never").tag(0)
                 }
                 if let problem = unload.problem { Problem(problem) }
+                // Last, because hardly anybody comes here for it.
+                LabeledContent("Uses \(ModelStatus.megabytes(models.model.size)) of storage") {
+                    if isDeleting { ProgressView().controlSize(.small).accessibilityLabel("Deleting") }
+                    Button("Delete speech model") { asksToDelete = true }.disabled(isDeleting)
+                        .confirmationDialog("Delete the speech model?", isPresented: $asksToDelete) {
+                            Button("Delete", role: .destructive, action: delete)
+                        } message: {
+                            Text(Consequence.deletingModel(size: models.model.size, server: engines.server?.name, isSharing: engines.sharing != .off))
+                        }
+                }
             }
+            if let problem { Problem(problem) }
         } header: { Text("This Mac") } footer: {
             if models.state == .ready { Footnote("The speech model needs memory while it is ready. Once that is free again, you can still talk at once, but the first words appear a little later.") }
         }
@@ -101,9 +101,9 @@ private struct ThisMacSection: View {
         case .missing: return "\(size) to download"
         case .ready:
             switch engines.local {
-            case .starting: return "Starting, \(size)"
-            case .failed: return "Not running, \(size)"
-            case .off, .running: return "Ready, \(size)"
+            case .starting: return "Starting"
+            case .failed: return "Not running"
+            case .off, .running: return "Ready"
             }
         case .failed(_, let received): return received > 0 ? "Stopped at \(received / 1_000_000) of \(size)" : "Not downloaded, \(size)"
         default: return status.text
@@ -120,30 +120,56 @@ private struct ThisMacSection: View {
     }
 }
 
-private struct ServerSection: View {
+/// Most people have one Mac, so this is folded away until it is used.
+private struct SecondMacSection: View {
+    @ObservedObject var engines: Engines
+    @ObservedObject var models: ModelStore
+    let entry: CodeEntry
+    let copy: (String) -> Void
+    let announce: (String) -> Void
+    @State private var opensSharing = false
+
+    private var showsSharing: Bool { opensSharing || engines.sharing != .off }
+
+    var body: some View {
+        Section {
+            ServerRows(engines: engines, models: models, entry: entry)
+            SharingRows(engines: engines, models: models, isOpen: $opensSharing, copy: copy, announce: announce)
+        } header: { Text("Second Mac") } footer: {
+            Footnote(engines.sharing != .off ? "The share code is like a password, so keep it to your own devices. Tadpole has to be running here. macOS may ask to allow incoming connections."
+                : showsSharing ? "Other devices can send recordings here and get the text back. Everything is encrypted."
+                : "If you have two Macs, one can transcribe for the other.")
+        }
+    }
+}
+
+private struct ServerRows: View {
     @ObservedObject var engines: Engines
     @ObservedObject var models: ModelStore
     @ObservedObject var entry: CodeEntry
+    /// Nil until the user opens or closes it.
+    @State private var isOpened: Bool?
     @State private var asksToRemove = false
     @State private var problem: String?
 
     var body: some View {
-        Section("Another Mac") {
-            if let server = engines.server {
-                InfoRow(symbol: "desktopcomputer", title: server.name, detail: state) {
-                    if engines.serverState == .checking { ProgressView().controlSize(.small).accessibilityHidden(true) }
-                    Button("Test") { Task { await engines.checkServer() } }.disabled(engines.serverState == .checking)
-                        .accessibilityLabel("Test the connection to \(server.name)")
-                    Button("Remove") { asksToRemove = true }.accessibilityLabel("Remove \(server.name)")
-                        .confirmationDialog("Remove \(server.name)?", isPresented: $asksToRemove) {
-                            Button("Remove", role: .destructive, action: remove)
-                        } message: { Text(Consequence.removingServer(hasModel: models.state == .ready)) }
-                }
-                if case .failed(let failure) = engines.serverState { Problem(failure.message) }
-                if let problem { Problem(problem) }
-            } else {
-                ServerCodeForm(entry: entry).padding(.vertical, 2)
+        if let server = engines.server {
+            InfoRow(symbol: "desktopcomputer", title: server.name, detail: state) {
+                if engines.serverState == .checking { ProgressView().controlSize(.small).accessibilityHidden(true) }
+                Button("Test") { Task { await engines.checkServer() } }.disabled(engines.serverState == .checking)
+                    .accessibilityLabel("Test the connection to \(server.name)")
+                Button("Remove") { asksToRemove = true }.accessibilityLabel("Remove \(server.name)")
+                    .confirmationDialog("Remove \(server.name)?", isPresented: $asksToRemove) {
+                        Button("Remove", role: .destructive, action: remove)
+                    } message: { Text(Consequence.removingServer(hasModel: models.state == .ready)) }
             }
+            if case .failed(let failure) = engines.serverState { Problem(failure.message) }
+            if let problem { Problem(problem) }
+        } else {
+            // Without a model, this is one of the two ways to go on.
+            let isOpen = entry.isInUse || isOpened ?? (models.state == .missing)
+            FoldRow(title: "Use another Mac", state: "Not connected", isOpen: isOpen, isLocked: entry.isInUse) { isOpened = !isOpen }
+            if isOpen { ServerCodeForm(entry: entry).padding(.vertical, 2) }
         }
     }
 

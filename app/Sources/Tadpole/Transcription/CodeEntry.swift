@@ -20,6 +20,9 @@ final class CodeEntry: ObservableObject {
     private var trimmed: String { code.trimmingCharacters(in: .whitespacesAndNewlines) }
     var canConnect: Bool { !isConnecting && !trimmed.isEmpty }
 
+    /// Its form must not go away now.
+    var isInUse: Bool { isConnecting || !code.isEmpty || problem != nil }
+
     func submit() async {
         guard canConnect else { return }
         problem = nil

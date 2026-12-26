@@ -17,6 +17,8 @@ public final class DictationCenter: ObservableObject {
         /// Gets the text and the focus from back then, and calls the last one as soon as another app has the text.
         public var deliver: @MainActor (String, FocusSnapshot?, @escaping @MainActor () -> Void) async -> Delivery
         public var play: @MainActor (DictationSound) -> Void
+        /// The names and brands to correct, as they are now.
+        public var words: @MainActor () -> WordList = { WordList() }
         public var transcription = Transcription()
         /// Recording goes on for a moment after the stop key, because the last word is still on its way
         /// through the audio hardware.
@@ -32,6 +34,8 @@ public final class DictationCenter: ObservableObject {
         /// How long the box offers a text that was not pasted, and what its button does.
         public var copyTime: @MainActor () -> TimeInterval = { 4 }
         public var copy: @MainActor (String) -> Void = { _ in }
+        /// Quitting waits for a paste, and says so if that takes longer than this.
+        public var quitNoteDelay: TimeInterval = 1
         /// How long a message about an earlier dictation stays in the box of the next one.
         public var noteTime: TimeInterval = 4
         /// How long the connection has to be gone, or the model to load, before the box says so. Short drops pass unnoticed.
@@ -70,6 +74,8 @@ public final class DictationCenter: ObservableObject {
         var usesThisMac = false
         /// How far the words in the box go, in samples. After a change of the server they wait until it is there too.
         var shownUpTo = 0
+        /// How far the one that works on it is, in samples.
+        var processed = 0
         var work: Task<Void, Never>?
         var activity: NSObjectProtocol?
         var cancelled = false
@@ -129,6 +135,8 @@ public final class DictationCenter: ObservableObject {
     private var waiting: BoxMessage?
     /// Results that history has not taken yet.
     private var unsaved: [UUID: Write] = [:]
+    /// The texts among them.
+    private var unsavedTexts: [UUID: HistoryStore.Unsaved] = [:]
     private var retrying: Task<Void, Never>?
     private var retranscriptions: [UUID: Task<Void, Never>] = [:]
     private var historyProblem: String?
@@ -188,6 +196,8 @@ public final class DictationCenter: ObservableObject {
         job.stopped = uptime()
         job.focus = Task { await environment.focus() }
         isProcessing = true
+        // A server that keeps up is a second or two behind.
+        box.isFinishing = !box.words.isEmpty && job.processed > 0 && job.recorder.available - job.processed < 15 * sampleRate
         box.mode = .processing
         box.voice.settle()
         // Notes about the microphone end here, and the others change.
@@ -304,7 +314,7 @@ public final class DictationCenter: ObservableObject {
             do {
                 guard FileManager.default.fileExists(atPath: file.path) else { throw Failure.local("The audio has expired.") }
                 let route = try await environment.connection.route()
-                result = .success(try await environment.transcription.upload(file: file, copies: paths.copies, route: route, standIn: await standIn(for: route),
+                let text = try await environment.transcription.upload(file: file, copies: paths.copies, route: route, standIn: await standIn(for: route),
                                                                              deadline: uptime() + environment.transcription.retranscribeRetry) { event in
                     let time = uptime()
                     Task { @MainActor in
@@ -314,7 +324,8 @@ public final class DictationCenter: ObservableObject {
                         case .live, .uploading, .waiting: break
                         }
                     }
-                })
+                }
+                result = .success(environment.words().apply(text))
             } catch {
                 // Only quitting cancels it. The entry says the same as after a crash.
                 result = .failure(Failure(error) == .cancelled ? .local(HistoryStore.interrupted) : Failure(error))
@@ -352,20 +363,32 @@ public final class DictationCenter: ObservableObject {
 
     /// Closes the file of a running recording before the app quits. It shows up as failed at the next start.
     /// Recordings that are being transcribed again are cancelled, and can be transcribed later.
-    public func prepareToQuit() async {
+    /// Returns the texts that could not be saved anywhere, oldest first.
+    @discardableResult
+    public func prepareToQuit() async -> [String] {
         if let job = current {
             end(job)
             _ = await job.recorder.stop()
         }
         // The old clipboard may still have to be put back. A text that comes from now on only goes into history.
         isQuitting = true
+        let note = Task {
+            try? await Task.sleep(for: .seconds(environment.quitNoteDelay))
+            // An app that hangs can take 15 s. The app ends right after it.
+            if !Task.isCancelled { show(.message(.quitting), seconds: 60) }
+        }
         await lastDelivery?.value
+        note.cancel()
         while let task = retranscriptions.values.first {
             task.cancel()
             await task.value
         }
         await storeAndWait { _ in }
         await writeUnsaved()
+        let left = unsavedTexts.values.sorted { $0.details.created < $1.details.created }
+        guard !left.isEmpty, await attempt({ try $0.putAside(left) }) != nil else { return [] }
+        log.error("\(left.count) texts could not be saved")
+        return left.map(\.text)
     }
 
     /// Written on the history queue and read after it.
@@ -375,7 +398,10 @@ public final class DictationCenter: ObservableObject {
 
     private func transcribe(_ job: Job) async {
         let result: Result<String, Failure>
-        do { result = .success(try await text(job)) } catch { result = .failure(Failure(error)) }
+        do {
+            let text = try await text(job)
+            result = .success(environment.words().apply(text))
+        } catch { result = .failure(Failure(error)) }
         // A failure is only final once the recording is complete.
         while !job.closed, !job.cancelled { try? await Task.sleep(for: .milliseconds(20)) }
         guard !job.cancelled else { return }
@@ -469,6 +495,9 @@ public final class DictationCenter: ObservableObject {
             case .final(let text): return text
             case .cancelled: throw Failure.cancelled
             case .gaveUp(let failure):
+                // From here on, somebody does all of it again.
+                job.processed = 0
+                if shown === job { box.isFinishing = false }
                 guard failure.isAway, let mac = standIn else { return try await upload(job, route, standIn, after: failure) }
                 // The whole recording again, and its text replaces everything from before.
                 log.info("this Mac takes over \(job.id)")
@@ -566,9 +595,10 @@ public final class DictationCenter: ObservableObject {
             setTrouble(job, failure)
         case .partial(_, let processed, let text):
             setConnection(job, nil, isLoading: processed == 0)
+            job.processed = processed
             if shown === job, processed >= job.shownUpTo {
                 job.shownUpTo = processed
-                box.show(words: text)
+                box.show(words: environment.words().apply(text))
             }
         case .progress(let processed, let total):
             setConnection(job, nil, isLoading: processed == 0)
@@ -735,16 +765,21 @@ public final class DictationCenter: ObservableObject {
 
     /// Returns whether it is written. If not, it is tried again later.
     private func save(_ id: UUID, _ result: Result<String, Failure>, _ details: HistoryStore.Details) async -> Bool {
-        await save(id) { store in
+        let isSaved = await save(id) { store in
             switch result {
             case .success(let text): try store.finish(id, text: text, details)
             case .failure(let failure): try store.fail(id, problem: failure.message, details)
             }
         }
+        // Not if it was written meanwhile.
+        if !isSaved, unsaved[id] != nil, case .success(let text) = result, !text.allSatisfy(\.isWhitespace) {
+            unsavedTexts[id] = .init(id: id, text: text, details: details)
+        }
+        return isSaved
     }
 
     private func save(_ id: UUID, _ write: @escaping Write) async -> Bool {
-        guard let failure = await attempt(write) else { unsaved[id] = nil; return true }
+        guard let failure = await attempt(write) else { forget(id); return true }
         unsaved[id] = write
         log.error("history write failed for \(id)")
         historyProblem = "History could not be saved. \(failure) Trying again."
@@ -764,12 +799,14 @@ public final class DictationCenter: ObservableObject {
     }
 
     private func writeUnsaved() async {
-        for (id, write) in unsaved where await attempt(write) == nil { unsaved[id] = nil }
+        for (id, write) in unsaved where await attempt(write) == nil { forget(id) }
         if unsaved.isEmpty, historyProblem != nil {
             if problem == historyProblem { problem = nil }
             historyProblem = nil
         }
     }
+
+    private func forget(_ id: UUID) { (unsaved[id], unsavedTexts[id]) = (nil, nil) }
 
     /// Runs one write in its turn. Returns what went wrong.
     private func attempt(_ write: @escaping Write) async -> String? {

@@ -34,7 +34,7 @@ struct UpdateStatus: Equatable {
             self.progress = progress
         case .installing(let version):
             text = "Installing Tadpole \(version)"
-            detail = isWaiting ? "Waits until your dictation is done and open questions are answered." : "Tadpole opens again by itself."
+            detail = isWaiting ? "Waits until all dictations are done, also those of other devices that use this Mac, and open questions are answered." : "Tadpole opens again by itself."
             isBusy = true
         case .failed(let message):
             text = message

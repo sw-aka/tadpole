@@ -33,6 +33,7 @@ final class GuidedSetup: ObservableObject {
 
     func back() { move(-1) }
     func next() { move(1) }
+    func open(_ new: Step) { if step != new { step = new } }
     func finish() { hasFinished = true }
 
     private func move(_ by: Int) { if let new = Step(rawValue: step.rawValue + by) { step = new } }

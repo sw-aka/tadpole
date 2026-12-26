@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Where the app keeps its data. Folders are 0700 and files 0600.
 public struct Paths: Sendable {
@@ -17,6 +18,8 @@ public struct Paths: Sendable {
     public var speechSettings: URL { root.appendingPathComponent("speech-settings.json") }
     /// Uploads while the speech helper decodes them.
     public var temp: URL { root.appendingPathComponent("temp", isDirectory: true) }
+    /// Texts that history did not take before the app had to end.
+    var unsaved: URL { root.appendingPathComponent("unsaved.json") }
     public var lock: URL { root.appendingPathComponent("lock") }
 
     public init(root: URL) { self.root = root }
@@ -35,6 +38,17 @@ public struct Paths: Sendable {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        }
+        leaveOutOfBackups()
+    }
+
+    /// A backup would keep recordings and texts for months. The settings are in the preferences, so they stay in it.
+    /// A disk that cannot note this is no reason not to start.
+    private func leaveOutOfBackups() {
+        var folder = root.resolvingSymlinksInPath(), values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        do { try folder.setResourceValues(values) } catch {
+            Logger(subsystem: "com.alldeploy.tadpole", category: "app").error("the data folder stays in backups: \(error.localizedDescription)")
         }
     }
 
@@ -73,10 +87,18 @@ public struct Paths: Sendable {
 public final class InstanceLock {
     private let fd: Int32
 
-    public init?(url: URL) {
+    /// nil if another copy has it. Anything else that goes wrong is an error, or the app would just be gone without a word.
+    public init?(url: URL) throws {
+        // It may have become read-only.
+        chmod(url.path, 0o600)
         let fd = open(url.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { return nil }
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { close(fd); return nil }
+        guard fd >= 0 else { throw RecordingFileError.system("Could not open \(url.path)", errno) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            let code = errno
+            close(fd)
+            if code == EWOULDBLOCK { return nil }
+            throw RecordingFileError.system("Could not lock \(url.path)", code)
+        }
         self.fd = fd
     }
 

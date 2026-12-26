@@ -76,6 +76,8 @@ pub struct App {
     /// Files take turns, so they slow live recordings as little as possible.
     turn: Arc<Semaphore>,
     guests: Guests,
+    /// Recordings and upload places of this Mac, also in the app for others.
+    here: (Arc<Recordings>, Arc<Semaphore>),
     /// When a refusal was last logged.
     refused: Arc<Mutex<Option<Instant>>>,
 }
@@ -102,15 +104,17 @@ impl App {
             uploads: Arc::new(Semaphore::new(MAX_GUEST_UPLOADS)),
             turn: Arc::new(Semaphore::new(1)),
         };
+        let uploads = Arc::new(Semaphore::new(MAX_UPLOADS));
         Self {
             pool,
+            here: (recordings.clone(), uploads.clone()),
             recordings,
             settings,
             scratch,
             token: token.into(),
             guest_reserve: GUEST_RESERVE,
             shared: false,
-            uploads: Arc::new(Semaphore::new(MAX_UPLOADS)),
+            uploads,
             turn: Arc::new(Semaphore::new(1)),
             guests,
             refused: Arc::default(),
@@ -139,6 +143,15 @@ impl App {
     pub fn expire(&self) {
         self.recordings.expire();
         self.guests.recordings.expire();
+    }
+
+    /// Whether anyone, here or on another device, has work in progress.
+    fn is_busy(&self) -> bool {
+        let (recordings, uploads) = &self.here;
+        recordings.is_busy()
+            || self.guests.recordings.is_busy()
+            || uploads.available_permits() < MAX_UPLOADS
+            || self.guests.uploads.available_permits() < MAX_GUEST_UPLOADS
     }
 
     fn knows(&self, headers: &HeaderMap) -> bool {
@@ -182,11 +195,6 @@ fn error(status: StatusCode, code: &str, message: &str) -> Response {
     (status, Json(body)).into_response()
 }
 
-fn no_space() -> Response {
-    let message = "the disk of the other Mac is nearly full";
-    error(StatusCode::INSUFFICIENT_STORAGE, "disk_full", message)
-}
-
 async fn authorize(State(app): State<App>, request: Request, next: Next) -> Response {
     if !app.knows(request.headers()) {
         app.log_refusal();
@@ -212,14 +220,19 @@ async fn discard(body: Body) {
 }
 
 /// Open to everyone. That the model is loaded tells that somebody dictates here,
-/// so only those with the token learn it.
+/// so only those with the token learn it, and whether there is work.
 async fn health(State(app): State<App>, headers: HeaderMap) -> Json<Value> {
-    Json(json!({
+    let known = app.knows(&headers);
+    let mut answer = json!({
         "status": "ok",
         "protocol": 1,
         "model": MODEL_NAME,
-        "loaded": app.knows(&headers) && app.pool.is_loaded(),
-    }))
+        "loaded": known && app.pool.is_loaded(),
+    });
+    if known {
+        answer["busy"] = app.is_busy().into();
+    }
+    Json(answer)
 }
 
 async fn read_settings(State(app): State<App>) -> Json<Settings> {
@@ -273,17 +286,10 @@ impl App {
         mut body: impl Stream<Item = Result<Bytes, E>> + Unpin,
         slot: OwnedSemaphorePermit,
     ) -> Result<Upload, Response> {
-        let internal = |e: String| {
-            log(&format!("upload failed: {e}"));
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                "could not process the upload",
-            )
-        };
-        let upload = self.scratch.file().map_err(|e| internal(e.to_string()))?;
+        let failed = |e: DecodeError| self.refusal(e);
+        let upload = self.scratch.file().map_err(|e| failed(e.into()))?;
         let file = std::fs::OpenOptions::new().append(true).open(upload.path());
-        let mut file = file.map_err(|e| internal(e.to_string()))?;
+        let mut file = file.map_err(|e| failed(e.into()))?;
         let mut size = 0;
         let end = tokio::time::Instant::now() + UPLOAD_TIME;
         loop {
@@ -311,30 +317,45 @@ impl App {
                 return Err(error(StatusCode::PAYLOAD_TOO_LARGE, "too_large", message));
             }
             if before / SPACE_STEP != size / SPACE_STEP && !self.scratch.has_space() {
-                return Err(no_space());
+                return Err(failed(DecodeError::NoSpace));
             }
-            file.write_all(&block)
-                .map_err(|e| internal(e.to_string()))?;
+            file.write_all(&block).map_err(|e| failed(e.into()))?;
         }
         drop(file);
-        match files::decode(upload, &self.scratch).await {
-            Ok(audio) => Ok(Upload { audio, slot }),
-            Err(DecodeError::Unreadable) => {
+        let audio = files::decode(upload, &self.scratch).await;
+        let audio = audio.map_err(failed)?;
+        Ok(Upload { audio, slot })
+    }
+
+    fn refusal(&self, reason: DecodeError) -> Response {
+        match reason {
+            DecodeError::Unreadable => {
                 let message = "the file is not readable audio";
-                Err(error(StatusCode::BAD_REQUEST, "bad_request", message))
+                error(StatusCode::BAD_REQUEST, "bad_request", message)
             }
-            Err(DecodeError::TooLong) => {
+            DecodeError::TooLong => {
                 let message = format!("the audio is over {} hours", files::MAX_HOURS);
-                Err(error(StatusCode::PAYLOAD_TOO_LARGE, "too_large", &message))
+                error(StatusCode::PAYLOAD_TOO_LARGE, "too_large", &message)
             }
-            Err(DecodeError::NoSpace) => Err(no_space()),
-            Err(DecodeError::Internal(e)) => Err(internal(e)),
+            DecodeError::NoSpace => {
+                let which = if self.shared { "the other" } else { "this" };
+                let message = format!("the disk of {which} Mac is nearly full");
+                error(StatusCode::INSUFFICIENT_STORAGE, "disk_full", &message)
+            }
+            DecodeError::Internal(e) => {
+                log(&format!("upload failed: {e}"));
+                error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "could not process the upload",
+                )
+            }
         }
     }
 
     fn upload_slot(&self) -> Result<OwnedSemaphorePermit, Response> {
         if !self.scratch.has_space() {
-            return Err(no_space());
+            return Err(self.refusal(DecodeError::NoSpace));
         }
         self.uploads.clone().try_acquire_owned().map_err(|_| {
             error(
